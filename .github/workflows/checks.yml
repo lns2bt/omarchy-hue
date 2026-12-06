@@ -1,0 +1,29 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Backend tests
+        run: python3 -B -m unittest discover -s tests -v
+      - name: Shell syntax and plugin manifest
+        run: |
+          bash -n install.sh
+          bash -n uninstall.sh
+          python3 -m json.tool manifest.json > /dev/null
+          python3 -m json.tool i18n/en.json > /dev/null
+          git diff --check

@@ -4,4 +4,5 @@ __pycache__/
 *.bak*
 hue.json
 hue-favorites.json
+hue-cinema.json
 *.log

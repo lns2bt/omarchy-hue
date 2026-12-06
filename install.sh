@@ -29,7 +29,7 @@ backup_dir="$state_home/omarchy-hue/backups"
 for executable in python3 omarchy omarchy-shell; do
   command -v "$executable" >/dev/null || die "Missing required command: $executable"
 done
-for file in manifest.json HuePanel.qml hue.py; do
+for file in manifest.json HuePanel.qml HuePicker.qml hue.py i18n/en.json; do
   [[ -f "$source_dir/$file" ]] || die "Missing source file: $file"
 done
 omarchy-shell shell ping >/dev/null || die "Omarchy shell is not running. Log into an Omarchy session first."
@@ -49,7 +49,9 @@ fi
 
 install -m 0644 "$source_dir/manifest.json" "$destination/manifest.json"
 install -m 0644 "$source_dir/HuePanel.qml" "$destination/HuePanel.qml"
+install -m 0644 "$source_dir/HuePicker.qml" "$destination/HuePicker.qml"
 install -m 0644 "$source_dir/hue.py" "$destination/hue.py"
+install -Dm 0644 "$source_dir/i18n/en.json" "$destination/i18n/en.json"
 
 omarchy-shell shell rescanPlugins >/dev/null
 if omarchy-shell shell listPlugins | python3 -c 'import json,sys; sys.exit(not any(p["id"] == "local.hue" and p["enabled"] for p in json.load(sys.stdin)))'; then

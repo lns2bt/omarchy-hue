@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local Hue CLIP v2 adapter for the Omarchy Hue bar widget (JSON on stdout)."""
 
+import fcntl
 import hashlib
 import http.client
 import ipaddress
@@ -19,6 +20,12 @@ import urllib.request
 
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omarchy" / "hue.json"
 FAVORITES = CONFIG.with_name("hue-favorites.json")
+CINEMA = CONFIG.with_name("hue-cinema.json")
+CINEMA_OFF_NAMES = {"couch", "bar", "kueche"}
+CINEMA_COLOR = "#800000"
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_DISCOVERY_BYTES = 64 * 1024
+MAX_DISCOVERED_BRIDGES = 16
 UUID_CHARS = set("0123456789abcdef-")
 
 
@@ -32,6 +39,14 @@ class HueAuthError(HueError):
 
 class HueCertificateError(HueError):
     pass
+
+
+class HueUnavailableError(HueError):
+    pass
+
+
+REQUEST_ERRORS = (HueError, OSError, http.client.HTTPException, json.JSONDecodeError)
+BRIDGE_ERRORS = (OSError, http.client.HTTPException, HueAuthError, HueCertificateError, HueUnavailableError)
 
 
 def address(value):
@@ -100,14 +115,27 @@ def request(config, method, path, body=None):
     try:
         conn.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
         response = conn.getresponse()
-        raw = response.read()
-        result = json.loads(raw) if raw else {}
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise HueError("The bridge response is too large.")
+        try:
+            result = json.loads(raw) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if response.status < 400:
+                raise HueError("The bridge returned invalid JSON.")
+            result = {}
         if response.status >= 400:
             errors = result.get("errors", "") if isinstance(result, dict) else result
-            error_type = HueAuthError if response.status in (401, 403) else HueError
+            if response.status in (401, 403):
+                error_type = HueAuthError
+            elif response.status == 429 or response.status >= 500:
+                error_type = HueUnavailableError
+            else:
+                error_type = HueError
             raise error_type("Bridge returned HTTP %d. %s" % (response.status, errors))
         if isinstance(result, dict) and result.get("errors"):
-            error = result["errors"][0]
+            errors = result["errors"]
+            error = errors[0] if isinstance(errors, list) else errors
             raise HueError(str(error.get("description", error) if isinstance(error, dict) else error))
         return result
     finally:
@@ -124,7 +152,8 @@ def paired(config):
 def resources(config):
     paired(config)
     result = request(config, "GET", "/clip/v2/resource")
-    if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+    if (not isinstance(result, dict) or not isinstance(result.get("data"), list)
+            or any(not isinstance(item, dict) for item in result["data"])):
         raise HueError("The bridge returned an invalid resource list.")
     return result["data"]
 
@@ -140,6 +169,63 @@ def members(group, lights, owners):
     return [light for light in lights if light["id"] in services or owners.get(light["id"]) in devices]
 
 
+def xy_hex(xy, brightness):
+    """Approximate display RGB from Hue xy; HSV value follows Hue brightness."""
+    if not xy or not isinstance(xy.get("x"), (int, float)) or not isinstance(xy.get("y"), (int, float)):
+        return None
+    x, y = xy["x"], xy["y"]
+    if not (math.isfinite(x) and math.isfinite(y) and 0 < y <= 1 and 0 <= x <= 1):
+        return None
+    X, Y, Z = x / y, 1, (1 - x - y) / y
+    rgb = [max(0, X * 1.656492 - Y * 0.354851 - Z * 0.255038),
+           max(0, -X * 0.707196 + Y * 1.655397 + Z * 0.036152),
+           max(0, X * 0.051713 - Y * 0.121364 + Z * 1.011530)]
+    peak = max(rgb)
+    if peak <= 0:
+        return None
+    value = max(0.01, min(1, (brightness if brightness is not None else 100) / 100))
+    linear_value = value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+    rgb = [c / peak * linear_value for c in rgb]
+    rgb = [12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055 for c in rgb]
+    return "#" + "".join("%02x" % round(c * 255) for c in rgb)
+
+
+def temperature_xy(mirek):
+    """Planckian approximation, sufficient for a white-mode picker preview."""
+    kelvin = max(1667, min(25000, 1_000_000 / mirek))
+    if kelvin <= 4000:
+        x = -0.2661239e9 / kelvin ** 3 - 0.2343589e6 / kelvin ** 2 + 0.8776956e3 / kelvin + 0.179910
+    else:
+        x = -3.0258469e9 / kelvin ** 3 + 2.1070379e6 / kelvin ** 2 + 0.2226347e3 / kelvin + 0.240390
+    if kelvin <= 2222:
+        y = -1.1063814 * x ** 3 - 1.34811020 * x ** 2 + 2.18555832 * x - 0.20219683
+    elif kelvin <= 4000:
+        y = -0.9549476 * x ** 3 - 1.37418593 * x ** 2 + 2.09137015 * x - 0.16748867
+    else:
+        y = 3.0817580 * x ** 3 - 5.87338670 * x ** 2 + 3.75112997 * x - 0.37001483
+    return {"x": x, "y": y}
+
+
+def appearance(lights):
+    colored = [l for l in lights if l["color"]]
+    reference = colored[0] if colored else None
+    mixed = any(l["colorHex"] is None or reference["colorHex"] is None
+                or l["whiteMode"] != reference["whiteMode"]
+                or any(abs(int(l["colorHex"][i:i+2], 16) - int(reference["colorHex"][i:i+2], 16)) > 4
+                       for i in (1, 3, 5)) for l in colored) if reference else False
+    warm = [l for l in lights if l["temperature"]]
+    current = [l["mirek"] for l in warm]
+    temperatures = [v for v in current if v is not None]
+    mixed_temperature = bool(temperatures) and (len(temperatures) != len(current)
+                                               or max(temperatures) - min(temperatures) > 2)
+    return {"colorHex": reference["colorHex"] if reference and not mixed else None,
+            "mixedColor": mixed, "whiteMode": bool(reference and reference["whiteMode"] and not mixed),
+            "temperature": bool(warm), "mirek": temperatures[0] if temperatures and not mixed_temperature else None,
+            "mixedTemperature": mixed_temperature,
+            "mirekMin": min((l["mirekMin"] for l in warm), default=153),
+            "mirekMax": max((l["mirekMax"] for l in warm), default=500)}
+
+
 def snapshot(items):
     by_type = {}
     for item in items:
@@ -151,10 +237,20 @@ def snapshot(items):
     for light in by_type.get("light", []):
         owners[light["id"]] = light.get("owner", {}).get("rid")
         owner = devices.get(owners[light["id"]], {})
-        lights.append({"id": light["id"], "name": owner.get("metadata", {}).get("name") or light.get("metadata", {}).get("name") or "Light",
+        ct = light.get("color_temperature", {})
+        schema = ct.get("mirek_schema", {})
+        mirek = ct.get("mirek") if ct.get("mirek_valid") and ct.get("mirek") else None
+        xy = temperature_xy(mirek) if mirek else light.get("color", {}).get("xy")
+        name = owner.get("metadata", {}).get("name") or light.get("metadata", {}).get("name") or "Light"
+        lights.append({"id": light["id"], "name": str(name)[:128],
                        "on": light.get("on", {}).get("on", False),
                        "brightness": light.get("dimming", {}).get("brightness"),
-                       "color": "color" in light, "xy": light.get("color", {}).get("xy")})
+                        "color": "color" in light, "xy": light.get("color", {}).get("xy"),
+                        "gamut": light.get("color", {}).get("gamut"),
+                       "colorHex": xy_hex(xy, light.get("dimming", {}).get("brightness")),
+                       "whiteMode": mirek is not None, "temperature": "color_temperature" in light,
+                       "mirek": mirek, "mirekMin": schema.get("mirek_minimum", 153),
+                       "mirekMax": schema.get("mirek_maximum", 500)})
     lights.sort(key=lambda x: x["name"].casefold())
     groups = []
     for kind, label in (("room", "Room"), ("zone", "Zone")):
@@ -163,10 +259,11 @@ def snapshot(items):
             if service:
                 relevant = members(group, lights, owners)
                 state = grouped.get(service, {})
-                groups.append({"id": group["id"], "name": group.get("metadata", {}).get("name", label),
+                name = group.get("metadata", {}).get("name") or label
+                groups.append({"id": group["id"], "name": str(name)[:128],
                                "kind": label, "service": service, "color": any(l["color"] for l in relevant),
                                "on": state.get("on", {}).get("on", False),
-                               "brightness": state.get("dimming", {}).get("brightness")})
+                               "brightness": state.get("dimming", {}).get("brightness"), **appearance(relevant)})
     groups.sort(key=lambda x: (x["kind"], x["name"].casefold()))
     homes = by_type.get("bridge_home", [])
     home_service = ref(homes[0].get("services", []), "grouped_light") if homes else None
@@ -178,20 +275,258 @@ def snapshot(items):
         group_id = scene.get("group", {}).get("rid")
         if group_id not in group_map:
             continue
-        scenes.append({"id": scene["id"], "name": scene.get("metadata", {}).get("name", "Scene"),
+        name = scene.get("metadata", {}).get("name") or "Scene"
+        scenes.append({"id": scene["id"], "name": str(name)[:128],
                        "group": group_id, "groupName": group_map[group_id]["name"],
                        "active": scene.get("status", {}).get("active", "inactive")})
     scenes.sort(key=lambda s: (s["groupName"].casefold(), s["name"].casefold()))
+    favorites_error = ""
+    try:
+        favorites = favorite_entries(bridge_id)
+    except HueError as exc:
+        favorites = []
+        favorites_error = str(exc)
     return {"lights": lights, "groups": groups, "scenes": scenes, "bridgeId": bridge_id,
-            "favorites": favorite_entries(bridge_id), "home": home_service,
+            "favorites": favorites, "favoritesError": favorites_error, "home": home_service,
+            "cinema": cinema_status(bridge_id, lights),
             "on": home_state.get("on", {}).get("on", any(light["on"] for light in lights)),
             "brightness": home_state.get("dimming", {}).get("brightness"),
-            "color": any(light["color"] for light in lights), "paired": True}
+            "color": any(light["color"] for light in lights), "paired": True, **appearance(lights)}
+
+
+def cinema_store():
+    try:
+        with CINEMA.open("rb") as source:
+            raw = source.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError()
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError()
+        return data
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as exc:
+        raise HueError("The Cinema settings could not be read. Check hue-cinema.json.") from exc
+
+
+def cinema_settings(entry, lights):
+    off_lights = entry.get("offLights", [l["id"] for l in lights if l["name"].casefold() in CINEMA_OFF_NAMES])
+    brightness = entry.get("brightness", 5)
+    color = entry.get("color", CINEMA_COLOR)
+    phase = entry.get("phase", "off")
+    restore = entry.get("restore", {})
+    if (not isinstance(off_lights, list) or not all(isinstance(value, str) for value in off_lights)
+            or type(brightness) is not int or not 1 <= brightness <= 100 or not isinstance(color, str)
+            or phase not in ("off", "applying", "active", "partial", "restoring")
+            or not isinstance(restore, dict) or (phase == "off" and restore)
+            or not all(isinstance(value, dict) for value in restore.values())):
+        raise HueError("The Cinema settings are invalid. Check hue-cinema.json.")
+    rgb_xy(color)
+    return {"offLights": off_lights, "brightness": brightness, "color": color, "phase": phase}
+
+
+def cinema_status(bridge_id, lights):
+    if not bridge_id:
+        return {"error": "The bridge did not provide its identity."}
+    try:
+        return cinema_settings(cinema_store().get(bridge_id, {}), lights)
+    except (HueError, AttributeError, TypeError) as exc:
+        return {"error": str(exc) if isinstance(exc, HueError) else "The Cinema settings are invalid."}
+
+
+def light_settings(light):
+    settings = {"on": {"on": light["on"]}}
+    if light["brightness"] is not None:
+        settings["dimming"] = {"brightness": light["brightness"] or 1}
+    if light["mirek"] is not None:
+        settings["color_temperature"] = {"mirek": light["mirek"]}
+    elif light["xy"] is not None:
+        settings["color"] = {"xy": light["xy"]}
+    return settings
+
+
+def light_changes(light, desired):
+    current = light_settings(light)
+    changes = {field: value for field, value in desired.items() if current.get(field) != value}
+    if "dimming" in changes and "dimming" in current:
+        # Hue rounds brightness to hardware steps (e.g. 5% becomes 5.14%).
+        if abs(changes["dimming"]["brightness"] - current["dimming"]["brightness"]) <= 0.25:
+            del changes["dimming"]
+    if "color" in changes and "color" in current:
+        # Bridge xy reports may have fewer decimal places than the command.
+        if all(abs(changes["color"]["xy"][axis] - current["color"]["xy"][axis]) <= 0.0002 for axis in ("x", "y")):
+            del changes["color"]
+    return changes
+
+
+def clip_xy(xy, gamut):
+    """Map xy outside the bulb's gamut to the nearest point on its boundary."""
+    if not isinstance(gamut, dict):
+        return xy
+    corners = [gamut.get(key, {}) for key in ("red", "green", "blue")]
+    if not all(isinstance(point, dict) and all(isinstance(point.get(axis), (int, float))
+               and 0 <= point[axis] <= 1 for axis in ("x", "y")) for point in corners):
+        return xy
+    edges = list(zip(corners, corners[1:] + corners[:1]))
+    signs = []
+    closest = []
+    for start, end in edges:
+        dx, dy = end["x"] - start["x"], end["y"] - start["y"]
+        length = dx * dx + dy * dy
+        if not length:
+            return xy
+        x, y = xy["x"] - start["x"], xy["y"] - start["y"]
+        signs.append(dx * y - dy * x)
+        fraction = max(0, min(1, (x * dx + y * dy) / length))
+        closest.append({"x": start["x"] + fraction * dx, "y": start["y"] + fraction * dy})
+    if min(signs) >= 0 or max(signs) <= 0:
+        return xy
+    point = min(closest, key=lambda p: (p["x"] - xy["x"]) ** 2 + (p["y"] - xy["y"]) ** 2)
+    return {axis: round(value, 5) for axis, value in point.items()}
+
+
+def cinema(config, action, args):
+    # Each helper invocation is a separate process. Serialize Cinema operations
+    # across widget instances, including the snapshot and every recovery write.
+    CINEMA.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = os.open(CINEMA.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise HueError("Another Cinema operation is in progress.") from exc
+        return update_cinema(config, action, args)
+    finally:
+        os.close(lock)
+
+
+def update_cinema(config, action, args):
+    view = snapshot(resources(config))
+    bridge_id = view["bridgeId"]
+    if not bridge_id or view["cinema"].get("error"):
+        raise HueError(view["cinema"]["error"])
+    store = cinema_store()
+    entry = store.setdefault(bridge_id, {})
+    lights = {light["id"]: light for light in view["lights"]}
+    settings = cinema_settings(entry, view["lights"])
+    if action == "save":
+        if settings["phase"] != "off":
+            raise HueError("Restore the lighting before editing Cinema settings.")
+        brightness, *off_lights = args
+        if not brightness.isdecimal() or len(brightness) > 3 or not 1 <= int(brightness) <= 100:
+            raise HueError("Cinema brightness must be between 1 and 100.")
+        color = settings["color"]
+        if off_lights and off_lights[0] == "--color":
+            if len(off_lights) < 2:
+                raise HueError("Enter a Cinema color in #RRGGBB format.")
+            _, color, *off_lights = off_lights
+            rgb_xy(color)
+        if any(target not in lights for target in off_lights):
+            raise HueError("A selected light is no longer on the bridge.")
+        entry.update(brightness=int(brightness), color=color.lower(), offLights=list(dict.fromkeys(off_lights)))
+        save(store, CINEMA)
+        view["cinema"] = cinema_settings(entry, view["lights"])
+        return {"state": view}
+
+    restoring = action == "restore"
+    if restoring:
+        if settings["phase"] == "off":
+            return {"state": view}
+        changes = entry.setdefault("restore", {})
+        entry["phase"] = "restoring"
+    else:
+        if settings["phase"] == "active":
+            return {"state": view}
+        if settings["phase"] != "off":
+            raise HueError("Restore the previous lighting before starting Cinema again.")
+        off_lights = set(settings["offLights"])
+        xy = rgb_xy(settings["color"])
+        changes = {}
+        # Prioritize the lights that would otherwise shine toward the screen.
+        for target, light in sorted(lights.items(), key=lambda item: item[0] not in off_lights):
+            if target in off_lights:
+                changes[target] = {"on": {"on": False}}
+            elif light["brightness"] is not None:
+                changes[target] = {"on": {"on": True}, "dimming": {"brightness": settings["brightness"]}}
+                if light["color"] and (light["xy"] is not None or light["mirek"] is not None):
+                    changes[target]["color"] = {"xy": clip_xy(xy, light["gamut"])}
+        if not changes:
+            raise HueError("There are no lights configured for Cinema.")
+        entry["restore"] = {target: light_settings(lights[target]) for target in changes}
+        entry["phase"] = "applying"
+    save(store, CINEMA)
+
+    failures = []
+    uncertain = {}
+    interrupted = False
+    operations = list(changes.items())
+    for index, (target, desired) in enumerate(operations):
+        light = lights.get(target)
+        if light is None:
+            entry["restore"].pop(target)
+            failures.append("A removed light could not be restored.")
+        else:
+            payload = light_changes(light, desired)
+            try:
+                if payload:
+                    request(config, "PUT", "/clip/v2/resource/light/" + resource_id(target), payload)
+            except REQUEST_ERRORS as exc:
+                uncertain[target] = "%s: %s" % (light["name"], exc)
+                if isinstance(exc, BRIDGE_ERRORS):
+                    interrupted = index < len(operations) - 1
+                    break
+                time.sleep(0.12)
+                continue
+            if payload and index < len(operations) - 1:
+                time.sleep(0.12)
+            if restoring:
+                entry["restore"].pop(target)
+        if restoring:
+            save(store, CINEMA)
+
+    if uncertain:
+        # A bridge can report a per-light communication warning even when the
+        # command took effect. Reconcile those writes before declaring failure.
+        try:
+            reported = snapshot(resources(config))["lights"]
+        except REQUEST_ERRORS:
+            reported = []
+        for light in reported:
+            target = light["id"]
+            if target in uncertain and not light_changes(light, changes[target]):
+                uncertain.pop(target)
+                if restoring:
+                    entry["restore"].pop(target)
+        failures.extend(uncertain.values())
+    if interrupted and not failures:
+        failures.append("The remaining lights were not updated.")
+    if restoring:
+        if not entry["restore"]:
+            entry.pop("restore")
+            entry.pop("phase")
+    else:
+        entry["phase"] = "partial" if failures else "active"
+    save(store, CINEMA)
+    warning = ""
+    if failures:
+        prefix = ("Restore is incomplete. You can try again." if entry.get("restore") else
+                  "Some lights could not be restored.") if restoring else "Cinema was only partly applied. Restore the saved lighting to try again."
+        warning = "%s %s" % (prefix, failures[0])
+    result = after_write(config, warning)
+    # The local journal remains authoritative if the bridge stopped responding.
+    if "state" not in result:
+        result["cinema"] = cinema_settings(entry, view["lights"])
+    return result
 
 
 def favorite_store():
     try:
-        data = json.loads(FAVORITES.read_text())
+        with FAVORITES.open("rb") as source:
+            raw = source.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError()
+        data = json.loads(raw)
         if not isinstance(data, dict) or not isinstance(data.get("bridges", {}), dict):
             raise ValueError()
         return data
@@ -213,6 +548,8 @@ def favorite_entries(bridge_id):
 
 def favorite(config, kind, target, enabled):
     view = snapshot(resources(config))
+    if view["favoritesError"]:
+        raise HueError(view["favoritesError"])
     bridge_id = view["bridgeId"]
     if not bridge_id:
         raise HueError("The bridge did not provide its identity.")
@@ -278,6 +615,26 @@ def resource_id(value):
     return value
 
 
+def write_each_light(config, lights, operation, payload_for):
+    accepted = 0
+    failures = []
+    for index, light in enumerate(lights):
+        try:
+            request(config, "PUT", "/clip/v2/resource/light/" + resource_id(light["id"]), payload_for(light))
+            accepted += 1
+        except REQUEST_ERRORS as exc:
+            failures.append("%s failed: %s" % (light["name"], exc))
+            if isinstance(exc, BRIDGE_ERRORS):
+                break
+        if index < len(lights) - 1:
+            time.sleep(0.12)
+    if not failures:
+        return ""
+    if not accepted:
+        raise HueError("Could not set %s. %s" % (operation, failures[0]))
+    return "%d of %d lights accepted the %s. %s" % (accepted, len(lights), operation, failures[0])
+
+
 def control(config, kind, target, operation, value):
     items = resources(config)
     view = snapshot(items)
@@ -301,7 +658,23 @@ def control(config, kind, target, operation, value):
         raise HueError("Unknown control scope.")
 
     warning = ""
-    if operation == "color":
+    if operation == "temperature":
+        try:
+            kelvin = float(value)
+            if not math.isfinite(kelvin) or not 1000 <= kelvin <= 10000:
+                raise ValueError()
+        except ValueError as exc:
+            raise HueError("White temperature must be between 1000 and 10000 K.") from exc
+        warm = [l for l in affected if l["temperature"]]
+        if not warm:
+            raise HueError("No temperature-capable lights in this selection.")
+
+        def temperature_payload(light):
+            mirek = max(light["mirekMin"], min(light["mirekMax"], round(1_000_000 / kelvin)))
+            return {"on": {"on": True}, "color_temperature": {"mirek": mirek}}
+
+        warning = write_each_light(config, warm, "temperature", temperature_payload)
+    elif operation == "color":
         colored = [l for l in affected if l["color"]]
         if not colored:
             raise HueError("No color-capable lights in this selection.")
@@ -313,17 +686,7 @@ def control(config, kind, target, operation, value):
             # throttling), but only when every member can accept a color.
             request(config, "PUT", "/clip/v2/resource/grouped_light/" + resource_id(service), payload)
         else:
-            for index, light in enumerate(colored):
-                try:
-                    request(config, "PUT", "/clip/v2/resource/light/" + resource_id(light["id"]), payload)
-                except (HueError, OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
-                    if index == 0:
-                        raise HueError("Could not set color for %s: %s" % (light["name"], exc)) from exc
-                    warning = "%d of %d lights accepted the color. %s failed: %s" % (
-                        index, len(colored), light["name"], exc)
-                    break
-                if index < len(colored) - 1:
-                    time.sleep(0.12)
+            warning = write_each_light(config, colored, "color", lambda light: payload)
     else:
         if not service:
             raise HueError("No group service is available on the bridge.")
@@ -346,33 +709,56 @@ def control(config, kind, target, operation, value):
     return after_write(config, warning)
 
 
+def discovered_bridges(candidates):
+    bridges = {}
+    for candidate in candidates:
+        try:
+            ip = address(candidate.get("ip"))
+        except HueError:
+            continue
+        bridges[ip] = {"ip": ip, "id": str(candidate.get("id", ""))[:128]}
+        if len(bridges) == MAX_DISCOVERED_BRIDGES:
+            break
+    return list(bridges.values())
+
+
+def discover():
+    try:
+        scan = subprocess.run(["avahi-browse", "-rtp", "_hue._tcp"],
+                              capture_output=True, text=True, errors="replace", timeout=4, check=False)
+        local = (line.split(";") for line in scan.stdout.splitlines())
+        found = discovered_bridges({"ip": parts[7], "id": parts[3]} for parts in local
+                                   if len(parts) >= 8 and parts[0] == "=" and parts[2] == "IPv4")
+        if found:
+            return {"bridges": found}
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        with urllib.request.urlopen("https://discovery.meethue.com/", timeout=4) as response:
+            raw = response.read(MAX_DISCOVERY_BYTES + 1)
+        if len(raw) <= MAX_DISCOVERY_BYTES:
+            records = json.loads(raw)
+            if isinstance(records, list):
+                return {"bridges": discovered_bridges({"ip": item.get("internalipaddress"), "id": item.get("id", "")}
+                                                       for item in records if isinstance(item, dict))}
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return {"bridges": [], "error": "Bridge not found. Enter its IP address manually."}
+
+
 def main(args):
     config = load()
     command = args[0] if args else "status"
+    if command == "cinema" and (
+        len(args) == 2 and args[1] in ("start", "restore") or len(args) >= 3 and args[1] == "save"
+    ):
+        return cinema(config, args[1], args[2:])
     if command == "recall" and len(args) == 2:
         return recall(config, args[1])
     if command == "favorite" and len(args) == 4:
         return favorite(config, *args[1:])
     if command == "discover":
-        found = []
-        try:
-            scan = subprocess.run(["avahi-browse", "-rtp", "_hue._tcp"],
-                                  capture_output=True, text=True, timeout=4, check=False)
-            for line in scan.stdout.splitlines():
-                parts = line.split(";")
-                if len(parts) >= 8 and parts[0] == "=" and parts[2] == "IPv4":
-                    found.append({"ip": address(parts[7]), "id": parts[3]})
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        if found:
-            return {"bridges": list({item["ip"]: item for item in found}.values())}
-        try:
-            with urllib.request.urlopen("https://discovery.meethue.com/", timeout=4) as response:
-                found = json.load(response)
-            return {"bridges": [{"ip": address(x["internalipaddress"]), "id": x.get("id", "")}
-                                 for x in found if "internalipaddress" in x]}
-        except (OSError, ValueError, KeyError):
-            return {"bridges": [], "error": "Bridge not found. Enter its IP address manually."}
+        return discover()
     if command == "probe" and len(args) == 2:
         ip = address(args[1])
         return {"ip": ip, "fingerprint": fingerprint(ip)}
@@ -408,6 +794,9 @@ def main(args):
             return {"paired": False, "trusted": bool(config.get("fingerprint")), "ip": config.get("ip", "")}
         try:
             return dict(snapshot(resources(config)), ip=config["ip"])
+        except HueCertificateError as exc:
+            return {"paired": False, "trusted": False, "ip": config["ip"],
+                    "certificateChanged": True, "message": str(exc)}
         except HueAuthError as exc:
             # A 403 can also mean insufficient permission or a temporary
             # bridge condition. Keep the key; manual re-pairing replaces it.

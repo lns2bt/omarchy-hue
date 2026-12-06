@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 import tempfile
 from unittest.mock import patch
@@ -51,6 +52,63 @@ class HueTests(unittest.TestCase):
         self.assertEqual(view["scenes"][0]["groupName"], "Corner")
         self.assertEqual(view["scenes"][0]["active"], "static")
 
+    def temperature_sample(self):
+        items = sample()
+        items[2]["color_temperature"] = {"mirek": 400, "mirek_valid": True,
+            "mirek_schema": {"mirek_minimum": 200, "mirek_maximum": 450}}
+        return items
+
+    def test_current_color_preview_tracks_brightness(self):
+        for color in ("#ff0000", "#41bd83", "#807030", "#ffffff"):
+            with self.subTest(color=color):
+                preview = hue.xy_hex(hue.rgb_xy(color), hue.color_brightness(color))
+                for i in (1, 3, 5):
+                    self.assertLessEqual(abs(int(preview[i:i+2], 16) - int(color[i:i+2], 16)), 2)
+        self.assertIsNone(hue.xy_hex({"x": 0.3, "y": 0}, 100))
+
+    def test_group_with_different_colors_reports_mixed(self):
+        items = sample()
+        items[3]["color"] = {"xy": hue.rgb_xy("#ff0000")}
+        view = hue.snapshot(items)
+        self.assertTrue(view["groups"][0]["mixedColor"])
+        self.assertIsNone(view["groups"][0]["colorHex"])
+
+    def test_white_mode_preview_and_capabilities(self):
+        view = hue.snapshot(self.temperature_sample())
+        light = next(l for l in view["lights"] if l["id"] == "light-a")
+        self.assertTrue(light["whiteMode"])
+        self.assertEqual(light["mirek"], 400)
+        self.assertEqual(light["colorHex"], hue.xy_hex(hue.temperature_xy(400), 65))
+        self.assertTrue(view["groups"][0]["temperature"])
+        self.assertEqual(view["groups"][0]["mirekMin"], 200)
+
+    def test_white_temperature_is_not_mixed_when_no_lights_use_white_mode(self):
+        items = self.temperature_sample()
+        items[2]["color_temperature"]["mirek_valid"] = False
+        group = hue.snapshot(items)["groups"][0]
+        self.assertIsNone(group["mirek"])
+        self.assertFalse(group["mixedTemperature"])
+
+    @patch("hue.time.sleep")
+    @patch("hue.resource_id", side_effect=lambda value: value)
+    @patch("hue.request", return_value={"data": []})
+    @patch("hue.resources")
+    def test_temperature_targets_only_capable_lights_and_clamps_limits(self, resources, request, resource_id, sleep):
+        resources.return_value = self.temperature_sample()
+        hue.control({}, "group", "room-a", "temperature", "6500")
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args.args[2], "/clip/v2/resource/light/light-a")
+        self.assertEqual(request.call_args.args[3], {"on": {"on": True}, "color_temperature": {"mirek": 200}})
+
+    @patch("hue.request")
+    @patch("hue.resources")
+    def test_invalid_temperature_does_not_write(self, resources, request):
+        resources.return_value = self.temperature_sample()
+        for value in ("nan", "inf", "0", "invalid"):
+            with self.subTest(value=value), self.assertRaises(hue.HueError):
+                hue.control({}, "group", "room-a", "temperature", value)
+        request.assert_not_called()
+
     @patch("hue.resource_id", side_effect=lambda value: value)
     @patch("hue.request")
     @patch("hue.resources")
@@ -71,6 +129,28 @@ class HueTests(unittest.TestCase):
         self.assertEqual(hue.FAVORITES.stat().st_mode & 0o777, 0o600)
         hue.favorite({}, "scene", "scene-a", "false")
         self.assertEqual(hue.favorite_entries("bridge-one"), [])
+
+    @patch("hue.resources")
+    def test_corrupt_favorites_do_not_take_the_bridge_offline(self, resources):
+        resources.return_value = self.scene_sample()
+        hue.FAVORITES.write_text("{invalid")
+        view = hue.snapshot(resources.return_value)
+        self.assertTrue(view["paired"])
+        self.assertEqual(view["favorites"], [])
+        self.assertIn("hue-favorites.json", view["favoritesError"])
+        with self.assertRaisesRegex(hue.HueError, "hue-favorites.json"):
+            hue.favorite({}, "scene", "scene-a", "true")
+        self.assertEqual(hue.FAVORITES.read_text(), "{invalid")
+
+    def test_display_names_are_bounded_and_keep_literal_markup(self):
+        items = self.scene_sample()
+        name = "<b>Evening</b>" + "x" * 150
+        items[5]["metadata"]["name"] = name
+        items[-2]["metadata"]["name"] = name
+        view = hue.snapshot(items)
+        self.assertEqual(view["groups"][1]["name"], name[:128])
+        self.assertEqual(view["scenes"][0]["name"], name[:128])
+        self.assertEqual(view["scenes"][0]["groupName"], name[:128])
 
     @patch("hue.request")
     @patch("hue.resources")
@@ -153,14 +233,44 @@ class HueTests(unittest.TestCase):
 
     @patch("hue.resources")
     @patch("hue.load", return_value={"ip": "192.168.1.2", "key": "key", "fingerprint": "pin"})
-    def test_status_marks_network_and_certificate_failures_offline(self, load, resources):
-        for error in (TimeoutError("timed out"), hue.HueCertificateError("certificate changed")):
-            with self.subTest(error=error):
-                resources.side_effect = error
-                result = hue.main(["status"])
-                self.assertTrue(result["paired"])
-                self.assertTrue(result["offline"])
-                self.assertIn(str(error), result["message"])
+    def test_status_marks_network_failure_offline(self, load, resources):
+        resources.side_effect = TimeoutError("timed out")
+        result = hue.main(["status"])
+        self.assertTrue(result["paired"])
+        self.assertTrue(result["offline"])
+        self.assertNotIn("certificateChanged", result)
+
+    @patch("hue.save")
+    @patch("hue.fingerprint")
+    @patch("hue.resources", side_effect=hue.HueCertificateError("certificate changed"))
+    @patch("hue.load")
+    def test_changed_certificate_requires_confirmed_trust_before_pairing(self, load, resources, fingerprint, save):
+        ip = "192.168.1.2"
+        config = {"ip": ip, "key": "existing-key", "fingerprint": "a" * 64}
+        load.return_value = config
+        fingerprint.return_value = "b" * 64
+
+        result = hue.main(["status"])
+        self.assertTrue(result["certificateChanged"])
+        self.assertFalse(result["paired"])
+        self.assertFalse(result["trusted"])
+        self.assertEqual(result["ip"], ip)
+        fingerprint.assert_not_called()
+        save.assert_not_called()
+
+        candidate = hue.main(["probe", ip])
+        self.assertEqual(candidate, {"ip": ip, "fingerprint": "b" * 64})
+        save.assert_not_called()
+
+        fingerprint.return_value = "c" * 64
+        with self.assertRaisesRegex(hue.HueError, "changed since it was checked"):
+            hue.main(["trust", ip, candidate["fingerprint"]])
+        save.assert_not_called()
+
+        fingerprint.return_value = candidate["fingerprint"]
+        result = hue.main(["trust", ip, candidate["fingerprint"]])
+        self.assertEqual(result, {"trusted": True, "paired": False})
+        save.assert_called_once_with({"ip": ip, "fingerprint": candidate["fingerprint"], "key": ""})
 
     @patch("hue.PinnedConnection")
     def test_pairing_request_does_not_send_old_application_key(self, connection):
@@ -170,6 +280,37 @@ class HueTests(unittest.TestCase):
                              "POST", "/api", {"devicetype": "omarchy_hue#laptop"})
         self.assertEqual(result[0]["success"]["username"], "new-key")
         self.assertNotIn("hue-application-key", connection.return_value.request.call_args.kwargs["headers"])
+
+    @patch("hue.PinnedConnection")
+    def test_http_access_denial_with_non_json_body_still_offers_repair(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 403
+        response.read.return_value = b"Forbidden"
+        with self.assertRaisesRegex(hue.HueAuthError, "HTTP 403"):
+            hue.request({"ip": "192.168.1.2", "key": "key", "fingerprint": "pin"},
+                        "GET", "/clip/v2/resource")
+
+    @patch("hue.urllib.request.urlopen")
+    @patch("hue.subprocess.run")
+    def test_discovery_ignores_invalid_records_and_deduplicates_local_results(self, run, online):
+        run.return_value = SimpleNamespace(stdout="\n".join(
+            "=;eth0;IPv4;Hue;_hue._tcp;local;hue.local;%s;443" % ip
+            for ip in ("invalid", "192.168.1.2", "192.168.1.2", "192.168.1.3")
+        ))
+        self.assertEqual(hue.discover()["bridges"], [
+            {"ip": "192.168.1.2", "id": "Hue"}, {"ip": "192.168.1.3", "id": "Hue"},
+        ])
+        online.assert_not_called()
+
+    @patch("hue.urllib.request.urlopen")
+    @patch("hue.subprocess.run", side_effect=FileNotFoundError)
+    def test_online_discovery_skips_invalid_entries_and_bounds_response(self, run, online):
+        response = online.return_value.__enter__.return_value
+        response.read.return_value = b'[null, {"internalipaddress": "invalid"}, {"internalipaddress": "192.168.1.2"}]'
+        self.assertEqual(hue.discover()["bridges"], [{"ip": "192.168.1.2", "id": ""}])
+        response.read.assert_called_once_with(hue.MAX_DISCOVERY_BYTES + 1)
+        response.read.return_value = b"x" * (hue.MAX_DISCOVERY_BYTES + 1)
+        self.assertIn("error", hue.discover())
 
     @patch("hue.resource_id", side_effect=lambda value: value)
     @patch("hue.request", return_value={"data": []})
@@ -200,6 +341,20 @@ class HueTests(unittest.TestCase):
         self.assertTrue(result["applied"])
         self.assertIn("1 of 2 lights", result["warning"])
         self.assertIn("light unreachable", result["warning"])
+
+    @patch("hue.time.sleep")
+    @patch("hue.resource_id", side_effect=lambda value: value)
+    @patch("hue.request")
+    @patch("hue.resources")
+    def test_device_error_does_not_block_other_temperature_targets(self, resources, request, resource_id, sleep):
+        items = self.temperature_sample()
+        items[3]["color_temperature"] = items[2]["color_temperature"]
+        resources.return_value = items
+        request.side_effect = [hue.HueError("Device communication issue"), {"data": []}]
+        result = hue.control({}, "group", "room-a", "temperature", "3000")
+        self.assertIn("1 of 2 lights", result["warning"])
+        self.assertIn("Ceiling failed", result["warning"])
+        self.assertTrue(request.call_args.args[2].endswith("/light/light-a"))
 
     @patch("hue.request", return_value={"data": {"unexpected": "object"}})
     def test_invalid_resource_list_is_not_treated_as_empty_bridge(self, request):
