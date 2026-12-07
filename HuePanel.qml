@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls as Controls
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import qs.Ui
@@ -22,6 +23,7 @@ Panel {
   property string errorText: ""
   property string statusMessage: ""
   property string actionNotice: ""
+  property var lightIssues: []
   property string infoText: ""
   property string tab: "all"
   property string chosenGroup: ""
@@ -40,13 +42,18 @@ Panel {
   readonly property bool showingSetup: !connected || settingUp
   readonly property var groups: bridgeState.groups || []
   readonly property var lights: bridgeState.lights || []
+  property var quickLightIds: []
+  readonly property var unavailableLights: lights.filter(light => light.reachable === false || lightIssues.includes(light.id))
+  readonly property var commandIssueLights: lights.filter(light => lightIssues.includes(light.id))
   readonly property var scenes: bridgeState.scenes || []
   readonly property var favorites: bridgeState.favorites || []
   readonly property var cinema: bridgeState.cinema || null
   readonly property bool cinemaActive: cinema !== null && cinema.phase === "active"
-  readonly property bool cinemaRestore: !!(cinema && cinema.phase && cinema.phase !== "off")
   readonly property bool canUseCinema: online && !busy && cinema !== null && !cinema.error
-  readonly property bool cinemaNeedsSave: !cinemaRestore && cinemaDraft
+  readonly property bool cinemaNeedsSave: !cinemaActive && cinemaDraft
+  readonly property string cinemaAction: strings.t(cinemaActive ? "cinema.restore" : "cinema.start")
+  readonly property string cinemaStatus: strings.t(busy && actionProc.kind === "cinema" ? "cinema.working"
+      : cinemaActive ? "cinema.active" : cinema && cinema.phase === "partial" ? "cinema.incomplete" : "cinema.off")
   property int cinemaBrightness: 5
   property string cinemaColor: "#800000"
   property var cinemaLightsOff: []
@@ -68,9 +75,17 @@ Panel {
   }
 
   component LightSlider: Controls.Slider {
+    id: control
+    property string caption: ""
+    property string readout: ""
     property bool movedWhilePressed: false
     signal committed(real level)
+    padding: 0
+    implicitHeight: Style.space(28)
+    hoverEnabled: true
+    opacity: root.online ? 1 : 0.6
     enabled: root.online && !root.busy
+    Accessible.name: caption
     onMoved: {
       if (pressed) movedWhilePressed = true
       else if (visible && enabled) committed(value)
@@ -79,6 +94,199 @@ Panel {
       if (pressed) movedWhilePressed = false
       else if (movedWhilePressed && visible && enabled) committed(value)
     }
+    background: Rectangle {
+      x: control.leftPadding
+      y: control.topPadding
+      width: control.availableWidth
+      height: control.availableHeight
+      color: "transparent"
+      border.width: 1
+      border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b,
+                            control.pressed || control.hovered || control.activeFocus ? 0.7 : 0.38)
+      Rectangle {
+        anchors.left: parent.left
+        anchors.leftMargin: 1
+        anchors.verticalCenter: parent.verticalCenter
+        width: Math.max(0, (parent.width - 2) * control.position)
+        height: parent.height - 2
+        color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.19)
+      }
+    }
+    handle: Rectangle {
+      width: Style.space(2)
+      height: control.availableHeight - 2
+      x: control.leftPadding + control.visualPosition * (control.availableWidth - width)
+      y: control.topPadding + 1
+      color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.8)
+    }
+    Text {
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(9)
+      anchors.verticalCenter: parent.verticalCenter
+      text: control.caption
+      textFormat: Text.PlainText
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+    }
+    Text {
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(9)
+      anchors.verticalCenter: parent.verticalCenter
+      text: control.readout
+      textFormat: Text.PlainText
+      color: root.foreground
+      opacity: 0.75
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+    }
+  }
+
+  component LightTile: Button {
+    id: tile
+    required property var lamp
+    readonly property bool unavailable: lamp.reachable === false || root.lightIssues.includes(lamp.id)
+    readonly property bool lit: lamp.on === true && !unavailable
+    readonly property color lampColor: lamp.swatchHex || lamp.colorHex || "#e8d8ba"
+    readonly property color signalColor: unavailable ? Commons.Color.warning : root.foreground
+    height: aperture.height + Style.space(4)
+    radius: 0
+    color: "transparent"
+    borderSpec: Border.none()
+    tooltipText: root.lightTooltip(lamp)
+    Accessible.role: Accessible.Button
+    Accessible.name: lamp.name
+    Accessible.description: tooltipText
+    onClicked: root.setLight("on", !lamp.on, "light", lamp.id)
+    onRightClicked: if (lamp.temperature) root.setLight("next_white", "", "light", lamp.id)
+
+    Item {
+      id: aperture
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(3)
+      anchors.verticalCenter: parent.verticalCenter
+      width: Style.space(28)
+      height: width
+
+      Item {
+        anchors.fill: parent
+        anchors.margins: Style.space(4)
+        opacity: tile.lit ? 1 : 0
+        visible: opacity > 0
+        Behavior on opacity {
+          NumberAnimation {
+            duration: Style.duration(tile.lit ? 180 : 120)
+            easing.type: Easing.OutCubic
+          }
+        }
+        Rectangle {
+          id: swatch
+          anchors.fill: parent
+          color: tile.lampColor
+          Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            y: Math.round(parent.height * 0.72)
+            height: 1
+            color: "#38000000"
+          }
+        }
+        MultiEffect {
+          anchors.fill: swatch
+          source: swatch
+          shadowEnabled: true
+          shadowColor: tile.lampColor
+          shadowOpacity: 0.72
+          shadowBlur: 0.55
+          shadowScale: 1.24
+          shadowVerticalOffset: 0
+        }
+      }
+      Rectangle {
+        anchors.fill: parent
+        color: "transparent"
+        border.width: 1
+        border.color: tile.signalColor
+        opacity: tile.hot ? 1 : 0.28
+      }
+      Rectangle {
+        anchors.top: parent.top
+        anchors.left: parent.left
+        width: Style.space(7)
+        height: 1
+        color: tile.signalColor
+        opacity: tile.hot || tile.unavailable ? 1 : 0.62
+        Rectangle { width: 1; height: parent.width; color: parent.color }
+      }
+      Rectangle {
+        anchors.bottom: parent.bottom
+        anchors.right: parent.right
+        width: Style.space(7)
+        height: 1
+        color: tile.signalColor
+        opacity: tile.hot || tile.unavailable ? 1 : 0.62
+        Rectangle {
+          anchors.bottom: parent.bottom
+          anchors.right: parent.right
+          width: 1
+          height: parent.width
+          color: parent.color
+        }
+      }
+      Text {
+        visible: tile.unavailable || !tile.lamp.on
+        anchors.centerIn: parent
+        text: tile.unavailable ? "×" : "·"
+        textFormat: Text.PlainText
+        color: tile.signalColor
+        opacity: tile.unavailable ? 0.9 : 0.48
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+    }
+    Text {
+      id: label
+      anchors.left: aperture.right
+      anchors.leftMargin: Style.space(9)
+      anchors.verticalCenter: aperture.verticalCenter
+      text: tile.lamp.shortName || tile.lamp.name.slice(0, 3).toUpperCase()
+      textFormat: Text.PlainText
+      color: tile.signalColor
+      opacity: tile.hot || tile.unavailable ? 1 : tile.lamp.on ? 0.8 : 0.52
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      font.letterSpacing: Style.space(1)
+    }
+    Rectangle {
+      anchors.left: label.right
+      anchors.leftMargin: Style.space(8)
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(5)
+      anchors.verticalCenter: aperture.verticalCenter
+      height: 1
+      color: tile.signalColor
+      opacity: tile.hot ? 0.45 : 0.13
+    }
+  }
+
+  onLightsChanged: {
+    // Keep the tiles alive across status refreshes so power changes can animate.
+    const ids = lights.map(lamp => lamp.id)
+    if (ids.length !== quickLightIds.length || ids.some((id, index) => id !== quickLightIds[index]))
+      quickLightIds = ids
+  }
+
+  function lightTooltip(light) {
+    const unavailable = light.reachable === false || lightIssues.includes(light.id)
+    const status = unavailable ? strings.t("panel.unreachable") : strings.t(light.on ? "panel.on" : "panel.off")
+    if (unavailable) return strings.t("panel.light_status").arg(light.name).arg(status)
+    return strings.t(light.temperature ? "panel.light_white_hint" : "panel.light_toggle_hint")
+                  .arg(light.name).arg(status)
+  }
+
+  function syncLightSliders() {
+    brightnessSlider.value = Qt.binding(() => root.brightness)
+    temperatureSlider.value = Qt.binding(() => root.temperature)
   }
 
   function loadCinemaSettings() {
@@ -90,7 +298,7 @@ Panel {
   }
 
   function toggleCinema() {
-    if (canUseCinema && !cinemaNeedsSave) run("cinema", [cinemaRestore ? "restore" : "start"])
+    if (canUseCinema && !cinemaNeedsSave) run("cinema", [cinemaActive ? "restore" : "start"])
   }
 
   onCinemaChanged: if (!cinemaDraft) loadCinemaSettings()
@@ -120,7 +328,10 @@ Panel {
   readonly property real temperature: selected && selected.mirek ? 1000000 / selected.mirek : (temperatureMin + temperatureMax) / 2
   readonly property real brightness: selected && selected.brightness != null ? selected.brightness : 100
 
-  onTargetChanged: if (lightPicker) Qt.callLater(lightPicker.reset)
+  onTargetChanged: if (lightPicker) {
+    syncLightSliders()
+    Qt.callLater(lightPicker.reset)
+  }
   onTabChanged: {
     expandedLightSection = ""
     expandedCinemaSection = ""
@@ -154,7 +365,14 @@ Panel {
       return
     }
     if (!next.ip && bridgeState.ip) next.ip = bridgeState.ip
-    if (next.bridgeId !== bridgeState.bridgeId) cinemaDraft = false
+    if (next.bridgeId !== bridgeState.bridgeId) {
+      cinemaDraft = false
+      lightIssues = []
+    } else {
+      // Remove transient markers when the bridge confirms a disconnected lamp is back.
+      lightIssues = lightIssues.filter(id => !lights.some(light => light.id === id && light.reachable === false)
+          || !(next.lights || []).some(light => light.id === id && light.reachable === true))
+    }
     bridgeState = next
     statusMessage = next.authError || next.certificateChanged ? next.message : ""
     if (statusMessage) infoText = ""
@@ -175,6 +393,7 @@ Panel {
     if (kind === "discover") discovered = []
     errorText = ""
     actionNotice = ""
+    if (kind === "set" || kind === "recall" || kind === "cinema") lightIssues = []
     actionProc.kind = kind
     actionProc.command = ["python3", helper, kind].concat(args || [])
     actionProc.running = true
@@ -248,10 +467,7 @@ Panel {
         if (result.error) {
           root.errorText = result.error
           root.pairing = false
-          if (actionProc.kind === "set") {
-            brightnessSlider.value = Qt.binding(() => root.brightness)
-            temperatureSlider.value = Qt.binding(() => root.temperature)
-          }
+          if (actionProc.kind === "set") root.syncLightSliders()
           if (actionProc.kind === "trust") {
             root.candidateFingerprint = ""
             root.infoText = ""
@@ -287,6 +503,8 @@ Panel {
           }
         } else if (actionProc.kind === "set" || actionProc.kind === "recall" || actionProc.kind === "favorite" || actionProc.kind === "cinema") {
           if (result.state) root.applyState(result.state)
+          if (result.lightIssues) root.lightIssues = result.lightIssues
+          if (actionProc.kind === "set" && result.lightIssues) root.syncLightSliders()
           if (actionProc.kind === "cinema") {
             if (result.cinema) root.bridgeState = Object.assign({}, root.bridgeState, {cinema: result.cinema})
             root.loadCinemaSettings()
@@ -538,29 +756,28 @@ Panel {
           }
 
           Row {
-            visible: root.tab === "all" || root.tab === "cinema"
+            visible: root.tab === "cinema"
             width: parent.width
             spacing: Style.space(8)
             Text {
               width: parent.width - cinemaButton.width - parent.spacing
               anchors.verticalCenter: cinemaButton.verticalCenter
               textFormat: Text.PlainText
-              text: {
-                if (root.busy && actionProc.kind === "cinema") return strings.t("cinema.working")
-                if (root.cinemaActive) return strings.t("cinema.active")
-                if (root.cinemaRestore) return strings.t("cinema.recovery")
-                return strings.t("cinema.off")
-              }
+              text: root.cinemaStatus
               wrapMode: Text.WordWrap
               color: root.foreground
               font.family: root.fontFamily
-              font.pixelSize: Style.font.body
+              font.pixelSize: Style.font.bodySmall
             }
             Button {
               id: cinemaButton
-              text: root.cinemaRestore ? strings.t("cinema.restore") : strings.t("cinema.start")
+              text: strings.t(root.cinemaActive ? "cinema.restore_short" : "cinema.start_short")
+              tooltipText: root.cinemaAction
               bordered: true
               selected: root.cinemaActive
+              horizontalPadding: Style.space(7)
+              verticalPadding: Style.space(4)
+              fontSize: Style.font.bodySmall
               foreground: root.foreground
               fontFamily: root.fontFamily
               enabled: root.canUseCinema && !root.cinemaNeedsSave
@@ -580,12 +797,26 @@ Panel {
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
           }
+          Text {
+            readonly property var issues: root.tab === "lights" ? root.unavailableLights : root.commandIssueLights
+            visible: root.tab !== "all" && text !== ""
+            width: parent.width
+            text: issues.length ? strings.t("panel.unreachable_names").arg(issues.map(light => light.name).join(", "))
+                  : ""
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            maximumLineCount: 2
+            elide: Text.ElideRight
+            color: Commons.Color.warning
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
           Column {
             visible: root.tab === "cinema" && root.cinema !== null && !root.cinema.error
             width: parent.width
             spacing: Style.space(6)
             Text {
-              visible: root.cinemaRestore
+              visible: root.cinemaActive
               width: parent.width
               text: strings.t("cinema.restore_help")
               textFormat: Text.PlainText
@@ -614,15 +845,17 @@ Panel {
               visible: root.expandedCinemaSection === "ambient"
               width: parent.width
               spacing: Style.space(4)
-              Controls.Slider {
+              LightSlider {
                 width: parent.width
+                caption: strings.t("panel.brightness")
+                readout: Commons.I18n.formatNumber(Math.round(value)) + "%"
                 from: 1
                 to: 100
                 stepSize: 1
                 value: root.cinemaBrightness
-                enabled: root.canUseCinema && !root.cinemaRestore
-                onMoved: {
-                  root.cinemaBrightness = Math.round(value)
+                enabled: root.canUseCinema && !root.cinemaActive
+                onCommitted: function(level) {
+                  root.cinemaBrightness = Math.round(level)
                   root.cinemaDraft = true
                 }
               }
@@ -633,7 +866,7 @@ Panel {
                 fontFamily: root.fontFamily
                 referenceHex: root.cinemaColor
                 liveDraft: true
-                enabled: root.canUseCinema && !root.cinemaRestore
+                enabled: root.canUseCinema && !root.cinemaActive
                 onPicked: function(hex) {
                   root.cinemaColor = hex
                   root.cinemaDraft = true
@@ -681,7 +914,7 @@ Panel {
                     iconText: selected ? "☑" : "☐"
                     foreground: root.foreground
                     fontFamily: root.fontFamily
-                    enabled: root.canUseCinema && !root.cinemaRestore
+                    enabled: root.canUseCinema && !root.cinemaActive
                     onClicked: {
                       const id = modelData.id
                       root.cinemaLightsOff = selected ? root.cinemaLightsOff.filter(lightId => lightId !== id)
@@ -700,7 +933,7 @@ Panel {
                 bordered: true
                 foreground: root.foreground
                 fontFamily: root.fontFamily
-                enabled: root.canUseCinema && !root.cinemaRestore && cinemaPicker.validDraft
+                enabled: root.canUseCinema && !root.cinemaActive && cinemaPicker.validDraft
                 onClicked: {
                   const ids = root.cinemaLightsOff.filter(id => root.lights.some(light => light.id === id))
                   root.run("cinema", ["save", String(root.cinemaBrightness), "--color", root.cinemaColor].concat(ids))
@@ -720,51 +953,6 @@ Panel {
             }
           }
 
-          Column {
-            visible: root.tab === "all" && root.favoriteRows.length > 0
-            width: parent.width
-            spacing: Style.space(4)
-            SectionButton {
-              expanded: root.favoritesExpanded
-              text: strings.t("panel.favorites").arg(Commons.I18n.formatNumber(root.favoriteRows.length))
-              onClicked: root.favoritesExpanded = !expanded
-            }
-            Flickable {
-              id: favoriteList
-              visible: root.favoritesExpanded
-              width: parent.width
-              height: Math.min(Style.space(90), favoriteColumn.implicitHeight)
-              contentWidth: width
-              contentHeight: favoriteColumn.implicitHeight
-              clip: true
-              boundsBehavior: Flickable.StopAtBounds
-              Controls.ScrollBar.vertical: Controls.ScrollBar { policy: Controls.ScrollBar.AsNeeded }
-              Column {
-                id: favoriteColumn
-                width: favoriteList.width - Style.space(9)
-                spacing: Style.space(2)
-                Repeater {
-                  model: root.favoriteRows
-                  Button {
-                    required property var modelData
-                    width: favoriteColumn.width
-                    clip: true
-                    leftAlign: true
-                    fontSize: Style.font.bodySmall
-                    text: "★ " + modelData.item.name + (modelData.kind === "scene" ? " · " + modelData.item.groupName : "")
-                    tooltipText: text
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    enabled: !root.busy && (modelData.kind !== "scene" || root.online)
-                    onClicked: {
-                      if (modelData.kind === "scene") root.activateScene(modelData.item.id)
-                      else { root.chosenGroup = modelData.item.id; root.tab = "groups" }
-                    }
-                  }
-                }
-              }
-            }
-          }
           Flickable {
             id: sceneList
             visible: root.tab === "scenes"
@@ -895,13 +1083,16 @@ Panel {
                   }
                   Button {
                     id: lightSwitch
-                    text: modelData.on ? "On" : "Off"
+                    text: modelData.reachable === false || root.lightIssues.includes(modelData.id)
+                          ? "×" : strings.t(modelData.on ? "panel.on" : "panel.off")
+                    tooltipText: root.lightTooltip(modelData)
                     bordered: true
                     verticalPadding: Style.space(4)
                     foreground: root.foreground
                     fontFamily: root.fontFamily
                     enabled: root.online && !root.busy
                     onClicked: root.setLight("on", !modelData.on, "light", modelData.id)
+                    onRightClicked: if (modelData.temperature) root.setLight("next_white", "", "light", modelData.id)
                   }
                 }
               }
@@ -926,6 +1117,7 @@ Panel {
               Text {
                 width: parent.width - scopeToggle.width - parent.spacing
                        - (groupStar.visible ? groupStar.width + parent.spacing : 0)
+                       - (cinemaShortcut.visible ? cinemaShortcut.width + parent.spacing : 0)
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.tab === "all" ? "Entire home" : root.selected ? root.selected.name : ""
                 textFormat: Text.PlainText
@@ -947,60 +1139,106 @@ Panel {
                 onClicked: root.toggleFavorite("group", root.chosenGroup)
               }
               Button {
+                id: cinemaShortcut
+                visible: root.tab === "all"
+                text: strings.t("cinema.tab")
+                iconText: "\uf008"
+                iconSize: Style.font.bodySmall
+                tooltipText: root.cinemaNeedsSave ? strings.t("cinema.unsaved") : root.cinemaAction
+                selected: root.cinemaActive
+                bordered: true
+                horizontalPadding: Style.space(6)
+                verticalPadding: Style.space(4)
+                fontSize: Style.font.bodySmall
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: root.canUseCinema && !root.cinemaNeedsSave
+                Accessible.name: root.cinemaAction
+                onClicked: root.toggleCinema()
+              }
+              Button {
                 id: scopeToggle
                 text: root.selected && root.selected.on ? "Turn off" : "Turn on"
                 bordered: true
+                horizontalPadding: Style.space(7)
                 verticalPadding: Style.space(4)
+                fontSize: Style.font.bodySmall
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 enabled: root.online && !root.busy && !!root.target
                 onClicked: root.setLight("on", !(root.selected && root.selected.on))
               }
             }
-            Row {
+            LightSlider {
+              id: brightnessSlider
               visible: root.selected && root.selected.brightness != null
               width: parent.width
-              spacing: Style.space(7)
-              Text {
-                id: brightnessLabel
-                anchors.verticalCenter: parent.verticalCenter
-                text: strings.t("panel.brightness")
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
+              caption: strings.t("panel.brightness")
+              readout: Commons.I18n.formatNumber(Math.round(value)) + "%"
+              from: 1
+              to: 100
+              stepSize: 1
+              value: root.brightness
+              onCommitted: function(level) { root.setLight("brightness", Math.round(level)) }
+            }
+            Column {
+              visible: root.tab === "all" && root.lights.length > 0
+              width: parent.width
+              spacing: Style.space(3)
+
+              Row {
+                width: parent.width
+                spacing: Style.space(4)
+                Text {
+                  width: parent.width - (unavailableCount.visible ? unavailableCount.width + parent.spacing : 0)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: strings.t("panel.quick_lights")
+                  textFormat: Text.PlainText
+                  color: root.foreground
+                  opacity: 0.65
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+                Text {
+                  id: unavailableCount
+                  visible: root.unavailableLights.length > 0
+                  text: strings.t("panel.unreachable_count").arg(Commons.I18n.formatNumber(root.unavailableLights.length))
+                  textFormat: Text.PlainText
+                  color: Commons.Color.warning
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
               }
-              LightSlider {
-                id: brightnessSlider
-                width: parent.width - brightnessLabel.width - brightnessValue.width - 2 * parent.spacing
-                from: 1
-                to: 100
-                stepSize: 1
-                value: root.brightness
-                onCommitted: function(level) { root.setLight("brightness", Math.round(level)) }
-              }
-              Text {
-                id: brightnessValue
-                width: Math.max(implicitWidth, Style.space(32))
-                anchors.verticalCenter: parent.verticalCenter
-                horizontalAlignment: Text.AlignRight
-                text: Commons.I18n.formatNumber(Math.round(brightnessSlider.value)) + "%"
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
+              Grid {
+                id: quickLights
+                width: parent.width
+                columns: 2
+                columnSpacing: Style.space(10)
+                rowSpacing: Style.space(3)
+                Repeater {
+                  model: root.tab === "all" ? root.quickLightIds : []
+                  LightTile {
+                    required property string modelData
+                    width: Math.floor((quickLights.width - quickLights.columnSpacing) / 2)
+                    lamp: root.lights.find(light => light.id === modelData) || {id: modelData, name: ""}
+                  }
+                }
               }
             }
             SectionButton {
-              visible: root.canTemperature
+              visible: root.tab !== "all" && root.canTemperature
               expanded: root.expandedLightSection === "white"
               text: strings.t("panel.white").arg(root.selected && root.selected.mixedTemperature ? strings.t("panel.mixed")
-                    : root.selected && root.selected.mirek ? Commons.I18n.formatNumber(Math.round(temperatureSlider.value / 50) * 50) + " K"
+                    : root.selected && root.selected.mirek ? Commons.I18n.formatNumber(Math.round(root.temperature / 50) * 50) + " K"
                     : strings.t("panel.inactive"))
               onClicked: root.expandedLightSection = expanded ? "" : "white"
             }
             LightSlider {
               id: temperatureSlider
-              visible: root.canTemperature && root.expandedLightSection === "white"
+              visible: root.tab !== "all" && root.canTemperature && root.expandedLightSection === "white"
               width: parent.width
+              caption: strings.t("panel.white_range")
+              readout: Commons.I18n.formatNumber(Math.round(value / 50) * 50) + " K"
               from: root.temperatureMin
               to: root.temperatureMax
               stepSize: 50
@@ -1040,6 +1278,51 @@ Panel {
               onPicked: function(hex) { root.setLight("color", hex) }
               onInvalidColor: root.errorText = strings.t("panel.invalid_color")
               onEditingCanceled: keys.forceActiveFocus()
+            }
+          }
+          Column {
+            visible: root.tab === "all" && root.favoriteRows.length > 0
+            width: parent.width
+            spacing: Style.space(4)
+            SectionButton {
+              expanded: root.favoritesExpanded
+              text: strings.t("panel.favorites").arg(Commons.I18n.formatNumber(root.favoriteRows.length))
+              onClicked: root.favoritesExpanded = !expanded
+            }
+            Flickable {
+              id: favoriteList
+              visible: root.favoritesExpanded
+              width: parent.width
+              height: Math.min(Style.space(90), favoriteColumn.implicitHeight)
+              contentWidth: width
+              contentHeight: favoriteColumn.implicitHeight
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+              Controls.ScrollBar.vertical: Controls.ScrollBar { policy: Controls.ScrollBar.AsNeeded }
+              Column {
+                id: favoriteColumn
+                width: favoriteList.width - Style.space(9)
+                spacing: Style.space(2)
+                Repeater {
+                  model: root.favoriteRows
+                  Button {
+                    required property var modelData
+                    width: favoriteColumn.width
+                    clip: true
+                    leftAlign: true
+                    fontSize: Style.font.bodySmall
+                    text: "★ " + modelData.item.name + (modelData.kind === "scene" ? " · " + modelData.item.groupName : "")
+                    tooltipText: text
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    enabled: !root.busy && (modelData.kind !== "scene" || root.online)
+                    onClicked: {
+                      if (modelData.kind === "scene") root.activateScene(modelData.item.id)
+                      else { root.chosenGroup = modelData.item.id; root.tab = "groups" }
+                    }
+                  }
+                }
+              }
             }
           }
         }

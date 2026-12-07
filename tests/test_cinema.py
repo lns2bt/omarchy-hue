@@ -29,7 +29,10 @@ class CinemaTests(unittest.TestCase):
             KITCHEN: self.light(KITCHEN, "Kueche", False, 50),
             PLUG: self.light(PLUG, "Plug", False),
         }
-        self.enterContext(patch("hue.resources", side_effect=lambda config: deepcopy([self.bridge, *self.lights.values()])))
+        self.connectivity = {"type": "zigbee_connectivity", "owner": {"rid": "bathroom"}, "status": "connected"}
+        self.lights[HALL]["owner"] = self.connectivity["owner"]
+        self.enterContext(patch("hue.resources", side_effect=lambda config: deepcopy(
+            [self.bridge, self.connectivity, *self.lights.values()])))
         self.request = self.enterContext(patch("hue.request", side_effect=self.write))
 
     @staticmethod
@@ -118,35 +121,39 @@ class CinemaTests(unittest.TestCase):
         self.cinema("start")
         self.assertEqual(self.lights[HALL]["color"]["xy"], gamut["red"])
 
-    def test_failed_activation_and_restore_keep_recovery_available(self):
+    def test_start_retries_a_bridge_interruption_without_replacing_the_baseline(self):
         initial = deepcopy(self.lights)
 
         def partial(config, method, path, payload):
-            self.write(config, method, path, payload)
             if path.endswith(COUCH):
-                raise TimeoutError("Response lost")
+                raise hue.HueUnavailableError("Bridge busy")
+            self.write(config, method, path, payload)
 
         self.request.side_effect = partial
         result = self.cinema("start")
-        self.assertIn("partly applied", result["warning"])
+        self.assertIn("before all lights were updated", result["warning"])
         self.assertEqual(result["state"]["cinema"]["phase"], "partial")
-        with self.assertRaisesRegex(hue.HueError, "Restore"):
-            self.cinema("start")
-
-        def reject_couch(config, method, path, payload):
-            if path.endswith(COUCH):
-                raise hue.HueError("Light unavailable")
-            self.write(config, method, path, payload)
-
-        self.request.side_effect = reject_couch
-        result = self.cinema("restore")
-        self.assertIn("incomplete", result["warning"])
-        self.assertEqual(result["state"]["cinema"]["phase"], "restoring")
-        self.assertEqual(list(hue.cinema_store()["home"]["restore"]), [COUCH])
+        self.assertFalse(self.lights[BAR]["on"]["on"])
+        self.assertTrue(self.lights[COUCH]["on"]["on"])
 
         self.request.side_effect = self.write
+        self.assertEqual(self.cinema("start")["state"]["cinema"]["phase"], "active")
         self.cinema("restore")
         self.assertEqual(self.lights, initial)
+
+    def test_lost_response_does_not_stop_reachable_lights_or_repeat_the_command(self):
+        def drop_response(config, method, path, payload):
+            if path.endswith(BAR):
+                raise TimeoutError("Response lost")
+            self.write(config, method, path, payload)
+
+        self.request.side_effect = drop_response
+        result = self.cinema("start")
+        self.assertIn("Could not confirm the update for Bar", result["warning"])
+        self.assertEqual(result["state"]["cinema"]["phase"], "active")
+        self.assertFalse(self.lights[COUCH]["on"]["on"])
+        targets = [call.args[2].rsplit("/", 1)[-1] for call in self.request.call_args_list]
+        self.assertEqual(targets, [BAR, COUCH, HALL])
 
     def test_settings_are_bridge_specific_and_protected_during_cinema(self):
         self.assertEqual(self.cinema("save", "12", HALL)["state"]["cinema"]["offLights"], [HALL])
@@ -174,6 +181,71 @@ class CinemaTests(unittest.TestCase):
         self.assertEqual(self.cinema("restore")["state"]["cinema"]["phase"], "off")
         self.request.assert_not_called()
 
+    def test_unreachable_lamp_is_skipped_when_starting_cinema(self):
+        self.connectivity["status"] = "disconnected"
+        result = self.cinema("start")
+        self.assertEqual(result["state"]["cinema"]["phase"], "active")
+        self.assertEqual(result["lightIssues"], [HALL])
+        self.assertNotIn(HALL, hue.cinema_store()["home"]["restore"])
+        self.assertFalse(self.lights[COUCH]["on"]["on"])
+        self.assertFalse(self.lights[HALL]["on"]["on"])
+
+    def test_restore_skips_unreachable_lamp_and_never_queues_a_retry(self):
+        self.cinema("start")
+        self.connectivity["status"] = "connectivity_issue"
+        result = self.cinema("restore")
+        self.assertEqual(result["state"]["cinema"]["phase"], "off")
+        self.assertEqual(result["lightIssues"], [HALL])
+        self.assertNotIn("warning", result)
+        self.assertTrue(self.lights[COUCH]["on"]["on"])
+        self.assertNotIn("restore", hue.cinema_store()["home"])
+
+        self.connectivity["status"] = "connected"
+        self.request.reset_mock()
+        result = self.cinema("restore")
+        self.assertEqual(result["state"]["cinema"]["phase"], "off")
+        self.request.assert_not_called()
+        self.assertTrue(self.lights[HALL]["on"]["on"])
+
+    def test_start_supersedes_an_old_restore_waiting_for_an_unreachable_light(self):
+        self.connectivity["status"] = "disconnected"
+        hue.save({"home": {"phase": "restoring", "restore": {HALL: {"on": {"on": False}}}}}, hue.CINEMA)
+        self.assertEqual(hue.snapshot(hue.resources({}))["cinema"]["phase"], "off")
+        result = self.cinema("start")
+        self.assertEqual(result["state"]["cinema"]["phase"], "active")
+        self.assertFalse(self.lights[COUCH]["on"]["on"])
+        self.assertEqual(result["lightIssues"], [HALL])
+        self.assertNotIn(HALL, hue.cinema_store()["home"]["restore"])
+
+    def test_restore_finishes_when_lamp_disconnects_during_the_write(self):
+        self.cinema("start")
+
+        def disconnected(config, method, path, payload):
+            if path.endswith(BAR):
+                raise hue.HueLightError({BAR})
+            self.write(config, method, path, payload)
+
+        self.request.side_effect = disconnected
+        result = self.cinema("restore")
+        self.assertEqual(result["state"]["cinema"]["phase"], "off")
+        self.assertEqual(result["lightIssues"], [BAR])
+        self.assertTrue(self.lights[COUCH]["on"]["on"])
+        self.assertNotIn("restore", hue.cinema_store()["home"])
+
+    def test_light_communication_warning_during_cinema_does_not_stop_activation(self):
+        def disconnected(config, method, path, payload):
+            if path.endswith(COUCH):
+                raise hue.HueLightError({COUCH})
+            self.write(config, method, path, payload)
+
+        self.request.side_effect = disconnected
+        result = self.cinema("start")
+        self.assertEqual(result["state"]["cinema"]["phase"], "active")
+        self.assertEqual(result["lightIssues"], [COUCH])
+        self.assertNotIn("warning", result)
+        self.assertEqual(self.lights[HALL]["dimming"], {"brightness": 5})
+        self.assertIn(COUCH, hue.cinema_store()["home"]["restore"])
+
     def test_device_rejection_does_not_skip_other_lights(self):
         def reject_bar(config, method, path, payload):
             if path.endswith(BAR):
@@ -182,8 +254,8 @@ class CinemaTests(unittest.TestCase):
 
         self.request.side_effect = reject_bar
         result = self.cinema("start")
-        self.assertEqual(result["state"]["cinema"]["phase"], "partial")
-        self.assertIn("Bar: Device communication issue", result["warning"])
+        self.assertEqual(result["state"]["cinema"]["phase"], "active")
+        self.assertIn("Could not confirm the update for Bar", result["warning"])
         self.assertTrue(self.lights[BAR]["on"]["on"])
         self.assertFalse(self.lights[COUCH]["on"]["on"])
         self.assertEqual(self.lights[HALL]["dimming"], {"brightness": 5})

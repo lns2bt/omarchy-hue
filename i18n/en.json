@@ -1,10 +1,12 @@
 {
   "cinema.tab": "Cinema",
   "cinema.start": "Start Cinema",
+  "cinema.start_short": "Start",
   "cinema.restore": "Restore lighting",
+  "cinema.restore_short": "Restore",
   "cinema.active": "Cinema is on",
   "cinema.off": "Cinema is off",
-  "cinema.recovery": "Lighting restore pending",
+  "cinema.incomplete": "Cinema did not finish. Start again to retry.",
   "cinema.working": "Updating Cinema…",
   "cinema.restore_help": "Restore your previous lighting to edit these settings.",
   "cinema.ambient": "Ambient light · %1%",
@@ -23,6 +25,16 @@
   "panel.invalid_color": "Enter a non-black color in #RRGGBB format.",
   "panel.mixed": "Mixed",
   "panel.pin": "Pin group",
+  "panel.quick_lights": "QUICK LIGHTS",
+  "panel.on": "On",
+  "panel.off": "Off",
+  "panel.light_status": "%1 · %2",
+  "panel.light_toggle_hint": "%1 · %2\nClick to toggle",
+  "panel.light_white_hint": "%1 · %2\nClick to toggle · Right-click for next white preset",
   "panel.unpin": "Unpin group",
-  "panel.white": "White temperature · %1"
+  "panel.unreachable": "Not reachable",
+  "panel.unreachable_count": "%1 unreachable",
+  "panel.unreachable_names": "Not reachable: %1",
+  "panel.white": "White temperature · %1",
+  "panel.white_range": "Warm to cool"
 }

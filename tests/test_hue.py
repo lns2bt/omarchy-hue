@@ -168,6 +168,25 @@ class HueTests(unittest.TestCase):
         self.assertFalse(view["lights"][0]["color"])
         self.assertEqual(view["home"], "group-home")
 
+    def test_quick_light_labels_are_short_and_distinct(self):
+        lights = [
+            {"type": "light", "id": str(index), "metadata": {"name": name}}
+            for index, name in enumerate(("Couch", "Couch", "Eingang Tuer", "Lightstrip 1", "Lightstrip 2", "<b>Bad</b>"))
+        ]
+        labels = {light["id"]: light["shortName"] for light in hue.snapshot(lights)["lights"]}
+        self.assertEqual(labels, {"0": "COU", "1": "CO2", "2": "ET", "3": "L1", "4": "L2", "5": "BBB"})
+        self.assertEqual({light["id"]: light["shortName"] for light in hue.snapshot(reversed(lights))["lights"]}, labels)
+
+    def test_disconnected_lamp_does_not_keep_home_power_on(self):
+        items = sample() + [
+            {"type": "zigbee_connectivity", "owner": {"rid": "device-a"}, "status": "connectivity_issue"},
+        ]
+        view = hue.snapshot(items)
+        self.assertFalse(view["on"])
+        self.assertFalse(view["groups"][0]["on"])
+        self.assertFalse(next(light for light in view["lights"] if light["name"] == "Desk")["reachable"])
+        self.assertTrue(next(light for light in view["lights"] if light["name"] == "Ceiling")["reachable"])
+
     @patch("hue.time.sleep")
     @patch("hue.resource_id", side_effect=lambda value: value)
     @patch("hue.request")
@@ -290,6 +309,19 @@ class HueTests(unittest.TestCase):
             hue.request({"ip": "192.168.1.2", "key": "key", "fingerprint": "pin"},
                         "GET", "/clip/v2/resource")
 
+    @patch("hue.PinnedConnection")
+    def test_bridge_communication_warning_identifies_light_by_id(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 200
+        response.read.return_value = (
+            b'{"data":[],"errors":[{"description":"device (light) 00000000-0000-0000-0000-000000000001'
+            b' has communication issues, command (.dimming.brightness) may not have effect"}]}'
+        )
+        with self.assertRaises(hue.HueLightError) as error:
+            hue.request({"ip": "192.168.1.2", "key": "key", "fingerprint": "pin"},
+                        "PUT", "/clip/v2/resource/grouped_light/group")
+        self.assertEqual(error.exception.targets, {"00000000-0000-0000-0000-000000000001"})
+
     @patch("hue.urllib.request.urlopen")
     @patch("hue.subprocess.run")
     def test_discovery_ignores_invalid_records_and_deduplicates_local_results(self, run, online):
@@ -355,6 +387,53 @@ class HueTests(unittest.TestCase):
         self.assertIn("1 of 2 lights", result["warning"])
         self.assertIn("Ceiling failed", result["warning"])
         self.assertTrue(request.call_args.args[2].endswith("/light/light-a"))
+
+    @patch("hue.resource_id", side_effect=lambda value: value)
+    @patch("hue.request", side_effect=hue.HueLightError({"light-a"}))
+    @patch("hue.resources")
+    def test_group_warning_refreshes_state_and_identifies_only_affected_lamp(self, resources, request, resource_id):
+        items = sample()
+        resources.return_value = items
+        result = hue.control({}, "all", "home", "brightness", "35")
+        request.assert_called_once()
+        self.assertIn("/grouped_light/", request.call_args.args[2])
+        self.assertEqual(result["lightIssues"], ["light-a"])
+        self.assertNotIn("warning", result)
+        self.assertTrue(result["state"]["paired"])
+
+    @patch("hue.request")
+    @patch("hue.resources")
+    def test_switching_known_unreachable_lamp_sends_no_write(self, resources, request):
+        resources.return_value = sample() + [
+            {"type": "zigbee_connectivity", "owner": {"rid": "device-a"}, "status": "disconnected"},
+        ]
+        result = hue.control({}, "light", "light-a", "on", "false")
+        self.assertEqual(result["lightIssues"], ["light-a"])
+        self.assertTrue(result["state"]["paired"])
+        request.assert_not_called()
+
+    @patch("hue.resource_id", side_effect=lambda value: value)
+    @patch("hue.request", return_value={"data": []})
+    @patch("hue.resources")
+    def test_quick_toggle_only_changes_power(self, resources, request, resource_id):
+        resources.return_value = self.temperature_sample()
+        hue.control({}, "light", "light-a", "on", "false")
+        hue.control({}, "light", "light-a", "on", "true")
+        self.assertEqual([call.args[3] for call in request.call_args_list],
+                         [{"on": {"on": False}}, {"on": {"on": True}}])
+
+    @patch("hue.resource_id", side_effect=lambda value: value)
+    @patch("hue.request", return_value={"data": []})
+    @patch("hue.resources")
+    def test_white_presets_cycle_with_supported_limits_and_preserve_brightness(self, resources, request, resource_id):
+        items = self.temperature_sample()
+        ct = items[2]["color_temperature"]
+        ct["mirek_valid"] = False
+        resources.return_value = items
+        for expected in (450, 345, 233, 200, 450):
+            hue.control({}, "light", "light-a", "next_white", "")
+            self.assertEqual(request.call_args.args[3], {"on": {"on": True}, "color_temperature": {"mirek": expected}})
+            ct.update(mirek=expected, mirek_valid=True)
 
     @patch("hue.request", return_value={"data": {"unexpected": "object"}})
     def test_invalid_resource_list_is_not_treated_as_empty_bridge(self, request):

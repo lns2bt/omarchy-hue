@@ -1,32 +1,63 @@
 # Hue for Omarchy
 
-A Philips Hue control panel for the Omarchy status bar. It uses Omarchy's native Quickshell panel, theme colors, and controls alongside the Wi-Fi and Bluetooth widgets. It talks directly to a Hue Bridge on your local network using the Hue CLIP API v2, including the Hue Bridge Pro.
+[![Checks](https://github.com/lns2bt/omarchy-hue/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/lns2bt/omarchy-hue/actions/workflows/checks.yml) [![MIT license](https://img.shields.io/badge/license-MIT-9584d1)](LICENSE)
 
-## Features
+![Philips Hue, right in the bar. The Omarchy panel shows a whole-home dimmer, a Cinema shortcut, and two columns of glowing lamp controls.](docs/images/hero.png)
 
-- **All:** switch or dim every light through the bridge-home grouped-light service; choose a color for color-capable lights.
-- **Groups:** browse Hue rooms and zones in a compact grid, then switch, dim, or color the selected group.
-- **Lights:** browse individual bulbs and control each one separately.
-- **Scenes:** recall existing Hue scenes, with their room/zone names and active status.
-- **Cinema:** dim the home for a movie, then restore the previous lighting from the **All** tab.
-- Pin scenes and groups with a star, then open **Favorites** on **All**. Scene favorites activate immediately; group favorites open the group controls. Favorites are stored locally per stable bridge identity in `hue-favorites.json`; deleted resources are hidden from quick access.
-- An HSV color picker with a saturation/brightness area, hue strip, live preview, and a synchronized `#RRGGBB` field. Dragging previews locally; releasing sends one command to the bridge. White-only lights can still be switched and dimmed; mixed groups send color only to compatible lights.
-- The picker follows the selected light's current color and brightness; groups with different colors show **Mixed**. The preview is an approximate display-RGB conversion from Hue xy, not a calibrated representation of the bulb's output. Editing a HEX value or dragging the picker pauses synchronization so polling does not overwrite your selection.
-- A warm-to-cool white-temperature slider for supported lights. It preserves brightness, sends on release, skips incompatible lights, and clamps each bulb to its own supported temperature range.
-- Automatic discovery using local mDNS (`avahi-browse`) with Hue's discovery endpoint as a fallback; manual local IP entry always works.
-- Errors remain visible next to the controls until you start another action.
-- Temporary bridge failures show an offline state and retry while the panel is open; access errors never silently delete the stored application key.
+A native [Omarchy](https://omarchy.org/) bar plugin for Philips Hue. It follows your shell theme and controls your Hue Bridge over the local network using the Hue v2 API. No Hue account or Python packages required.
 
-## Requirements
+## Get started
 
-- An Omarchy installation with the Quickshell-based `omarchy-shell` and its `qs.Ui` components.
-- Python 3 (standard library only); no Hue account or Python packages required.
-- A reachable Hue Bridge on the same local network. Pressing the bridge button is required once to authorize the app.
-- Optional: `avahi-browse` for local mDNS discovery. If discovery fails, enter the bridge's local IPv4 address.
+From a terminal in your Omarchy session:
 
-## Install
+```sh
+omarchy plugin add https://github.com/lns2bt/omarchy-hue.git --enable --yes
+```
 
-While logged into an Omarchy desktop session:
+You’ll need the Quickshell-based `omarchy-shell`, Python 3.11 or newer, and a Hue Bridge on the same local network. Hue Bridge Pro is supported.
+
+1. Click the **lightbulb** in the bar. Choose **Discover**, or enter the bridge’s local IPv4 address and select **Connect**.
+2. Review the displayed SHA-256 certificate fingerprint, then select **Trust bridge**.
+3. Press the physical button on your Hue Bridge and select **Press button & pair**.
+
+## A quick tour
+
+| Quick lights | Cinema |
+| :---: | :---: |
+| ![All tab with a brightness slider and a two-column grid of individual lamps](docs/images/quick-lights.png) | ![Cinema tab with its ambient brightness slider, color picker, and lights-to-turn-off section](docs/images/cinema.png) |
+| Dim the whole home or tap an individual lamp. | Pick the ambient color and which lights go dark. |
+
+*Screenshots show the shipped panel with a demo bridge.*
+
+- **All:** Switch or dim the whole home. The two-column **Quick lights** grid shows each lamp’s current color. Left-click a square to toggle its power; right-click to cycle through four white presets on supported lamps. Hover for the full lamp name.
+- **Groups and Lights:** Control rooms, zones, or individual lamps. The color picker accepts HEX values, and the white-temperature slider preserves brightness.
+- **Scenes and favorites:** Recall existing Hue scenes. Star a scene or group to pin it under **Favorites** on **All**.
+- **Unreachable lamps:** An amber × marks a lamp that isn’t responding. The other lights stay controllable.
+
+### Set up Cinema
+
+In the **Cinema** tab, open **Ambient light** to choose a color and brightness, or **Lights to turn off** to choose which lamps go dark. Save the settings, then click **Cinema** beside the home power button on **All**. The default is dark red (`#800000`) at **5%**; lights named `Couch`, `Bar`, and `Kueche` are selected to turn off. Adjustable white-only bulbs just dim; non-dimmable devices stay as they are unless selected to turn off.
+
+Click **Cinema** again, or **Restore** in the Cinema tab, to restore the reachable lamps’ previous power, brightness, and static color or white temperature. Unreachable lamps are skipped, and the plugin does not replay missed commands when they reconnect. A fresh start takes precedence over an unfinished restore. Hue scenes and effects aren’t restarted.
+
+## Update or remove
+
+To update an installation made with `omarchy plugin add`:
+
+```sh
+omarchy plugin update local.hue --yes
+```
+
+To remove the plugin:
+
+```sh
+omarchy plugin remove local.hue --yes
+```
+
+Removal keeps your pairing, favorites, and Cinema settings on disk.
+
+<details>
+<summary>Install or update from a local checkout</summary>
 
 ```sh
 git clone https://github.com/lns2bt/omarchy-hue.git
@@ -34,68 +65,30 @@ cd omarchy-hue
 bash install.sh
 ```
 
-The installer copies the plugin to `~/.config/omarchy/plugins/local.hue/`, rescans plugins, and enables the widget on the right side of the bar (before Bluetooth when available). It needs no root privileges. To update a previously *manually installed* copy, run:
+The script installs the widget under `${XDG_CONFIG_HOME:-~/.config}/omarchy/plugins/local.hue/` and enables it in the bar. Use `bash install.sh --upgrade` for future updates to this manually installed copy. Backups are saved under `${XDG_STATE_HOME:-~/.local/state}/omarchy-hue/backups/`.
 
-```sh
-bash install.sh --upgrade
-```
+Run `bash uninstall.sh` to remove a manually installed copy, or `bash uninstall.sh --purge` to remove its local data as well. If Cinema is active, restore your lighting before purging.
 
-`--upgrade` backs up the existing plugin under `${XDG_STATE_HOME:-~/.local/state}/omarchy-hue/backups/`. When first enabling the widget, the installer also backs up `shell.json` there. It does not overwrite an existing plugin unless you explicitly use `--upgrade`. It does not alter or copy your bridge credentials.
+</details>
 
-The repository root also contains `manifest.json`, so you can use Omarchy's native plugin installer instead:
+<details>
+<summary>Bridge discovery, pairing, and local data</summary>
 
-```sh
-omarchy plugin add https://github.com/lns2bt/omarchy-hue.git --enable --yes
-omarchy plugin update local.hue --yes
-```
+Discovery tries local mDNS through `avahi-browse` if available, then falls back to `discovery.meethue.com`. Enter the bridge IP manually to skip discovery. Lighting commands go directly to the bridge over pinned HTTPS.
 
-Use the `omarchy plugin` commands, rather than `install.sh`, to manage a git-installed copy.
+To switch bridges, open settings with the gear in the panel. If a bridge’s certificate changes, choose **Check new certificate**, verify the fingerprint, select **Trust bridge again**, and pair using the physical button. A bridge access error leaves the existing application key in place until you re-pair.
 
-## Pair a bridge
+The plugin stores `hue.json` (IP, certificate pin, and application key; mode `0600`), `hue-favorites.json`, and `hue-cinema.json` under `${XDG_CONFIG_HOME:-~/.config}/omarchy/`. Favorites and Cinema settings are scoped to a bridge.
 
-1. Click the lightbulb icon in the bar. If already paired, open bridge settings with the gear. Select **Discover** or enter your bridge's local IPv4 address and click **Connect**.
-2. Check the displayed SHA-256 certificate fingerprint and click **Trust bridge**. The first connection is explicit trust-on-first-use; the certificate is pinned for later requests. A changed certificate requires confirmation again.
-3. Press the physical button on the Hue Bridge and click **Press button & pair**. The panel retries briefly during the bridge's pairing window.
-4. Choose **All**, **Groups**, or **Lights** and control the selected scope.
-
-If the panel shows **Certificate changed**, click **Check new certificate** for the saved bridge address, review the new fingerprint, and click **Trust bridge again**. Then pair with the physical button as in step 3. The old application key is replaced through pairing.
-
-The IP address, pinned fingerprint, and application key are stored in `${XDG_CONFIG_HOME:-~/.config}/omarchy/hue.json` with `0600` permissions. Credentials are never part of this repository, the plugin manifest, or Omarchy's `shell.json`. All lighting commands use the local bridge over HTTPS. Discovery may contact `discovery.meethue.com` if local mDNS does not find a bridge; entering the IP avoids discovery.
-
-## Cinema mode
-
-On the **All** tab, choose **Start Cinema** to turn off lights named `Couch`, `Bar`, and `Kueche` and turn the other dimmable lights on at 5%. Color-capable lamps default to dark red (`#800000`); white-only lamps just dim. Open **Ambient light** in the **Cinema** tab to change brightness or color, or **Lights to turn off** to change the selection. Save your changes before starting Cinema. Non-dimmable lights stay as they are unless selected to turn off.
-
-Choose **Restore lighting** on either tab to restore the saved power, brightness, and static color or white temperature of the affected lights. Cinema does not restart scenes, animations, or effects. The snapshot is saved before sending commands, so you can retry an interrupted or incomplete restore after reconnecting or restarting Omarchy. The per-bridge settings and recovery data are kept at `${XDG_CONFIG_HOME:-~/.config}/omarchy/hue-cinema.json`.
-
-## Uninstall
-
-For a manually installed copy:
-
-```sh
-bash uninstall.sh
-```
-
-This disables the widget and removes its code, retaining pairing, favorites, and Cinema data. Restore your lighting before purging if Cinema is active. To also delete the local data:
-
-```sh
-bash uninstall.sh --purge
-```
-
-For a plugin installed with `omarchy plugin add`, use `omarchy plugin remove local.hue --yes` instead. To remove pairing data as well, delete your `hue.json` separately.
+</details>
 
 ## Development
 
 ```sh
 python3 -B -m unittest discover -s tests -v
+omarchy plugin validate .
 ```
 
-GitHub Actions runs the backend tests on Python 3.11–3.13 for pushes and pull requests, and checks the shell-script syntax and plugin manifest. Quickshell rendering still needs a local Omarchy session.
+The panel is written in QML; [`hue.py`](hue.py) handles the Hue v2 resource graph and HTTPS calls using Python’s standard library. GitHub Actions runs the test suite on Python 3.11–3.13. Rendering the panel requires a local Omarchy session.
 
-`hue.py` is a small JSON-over-stdout helper. It reads the Hue v2 resource graph, maps rooms and zones to grouped-light services, translates RGB colors to CIE xy plus HSV value to Hue brightness, and makes pinned HTTPS requests. Choosing a color also sets brightness to the value shown in the picker. When all lights in a selection support color, a single grouped-light PUT avoids a burst of per-light writes; mixed groups target color-capable lights individually.
-
-A bridge-accepted write and the subsequent state refresh are reported separately: if refreshing fails, the panel shows a warning rather than claiming the command failed. When only some lights in a mixed group accept a color, the panel reports the partial result. A 401/403 response offers re-pairing without discarding the saved key, and pairing does not send that old key in its request.
-
-API references: [authentication](https://www.openhue.io/api/openhue-api-1/auth.md), [resources](https://www.openhue.io/api/openhue-api-1/resource.md), [lights](https://www.openhue.io/api/openhue-api-1/light.md), [grouped lights](https://www.openhue.io/api/openhue-api-1/grouped-light.md), [rooms](https://www.openhue.io/api/openhue-api-1/room.md), and [zones](https://www.openhue.io/api/openhue-api-1/zone.md).
-
-Licensed under MIT. Philips Hue is a trademark of Signify; this community project is not affiliated with Signify.
+Licensed under [MIT](LICENSE). Philips Hue is a trademark of Signify. This community project is not affiliated with Signify.
