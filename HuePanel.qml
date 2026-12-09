@@ -28,9 +28,13 @@ Panel {
   property string tab: "all"
   property string chosenGroup: ""
   property string chosenLight: ""
-  property string expandedLightSection: ""
+  property var lightSections: ({})
+  readonly property string expandedLightSection: lightSections[tab] || ""
   property string expandedCinemaSection: ""
   property bool favoritesExpanded: false
+  property var keyboardTarget: null
+  property var editingSlider: null
+  property real sliderDraft: 0
   property bool settingUp: false
   property bool pairing: false
   property int pairAttempts: 0
@@ -61,7 +65,14 @@ Panel {
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
-  component SectionButton: Button {
+  component PanelButton: Button {
+    id: control
+    property string navigationId: ""
+    hasCursor: root.keyboardTarget === (navigationId || control)
+    function keyboardActivate() { clicked() }
+  }
+
+  component SectionButton: PanelButton {
     property bool expanded: false
     width: parent.width
     clip: true
@@ -79,13 +90,20 @@ Panel {
     property string caption: ""
     property string readout: ""
     property bool movedWhilePressed: false
+    readonly property bool keyboardEditing: root.editingSlider === control
+    readonly property real displayValue: keyboardEditing ? root.sliderDraft : value
+    readonly property real displayPosition: to > from ? (displayValue - from) / (to - from) : 0
     signal committed(real level)
+    focusPolicy: Qt.NoFocus
     padding: 0
     implicitHeight: Style.space(28)
     hoverEnabled: true
     opacity: root.online ? 1 : 0.6
     enabled: root.online && !root.busy
     Accessible.name: caption
+    function keyboardActivate() { root.editSlider(control) }
+    onEnabledChanged: if (!enabled && keyboardEditing) root.editingSlider = null
+    onVisibleChanged: if (!visible && keyboardEditing) root.editingSlider = null
     onMoved: {
       if (pressed) movedWhilePressed = true
       else if (visible && enabled) committed(value)
@@ -101,13 +119,14 @@ Panel {
       height: control.availableHeight
       color: "transparent"
       border.width: 1
-      border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b,
-                            control.pressed || control.hovered || control.activeFocus ? 0.7 : 0.38)
+      border.color: control.keyboardEditing ? Commons.Color.accent
+        : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b,
+                  control.pressed || control.hovered || root.keyboardTarget === control ? 0.9 : 0.38)
       Rectangle {
         anchors.left: parent.left
         anchors.leftMargin: 1
         anchors.verticalCenter: parent.verticalCenter
-        width: Math.max(0, (parent.width - 2) * control.position)
+        width: Math.max(0, (parent.width - 2) * control.displayPosition)
         height: parent.height - 2
         color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.19)
       }
@@ -115,7 +134,8 @@ Panel {
     handle: Rectangle {
       width: Style.space(2)
       height: control.availableHeight - 2
-      x: control.leftPadding + control.visualPosition * (control.availableWidth - width)
+      x: control.leftPadding + (control.mirrored ? 1 - control.displayPosition : control.displayPosition)
+         * (control.availableWidth - width)
       y: control.topPadding + 1
       color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.8)
     }
@@ -133,7 +153,7 @@ Panel {
       anchors.right: parent.right
       anchors.rightMargin: Style.space(9)
       anchors.verticalCenter: parent.verticalCenter
-      text: control.readout
+      text: control.keyboardEditing ? "‹ " + control.readout + " ›" : control.readout
       textFormat: Text.PlainText
       color: root.foreground
       opacity: 0.75
@@ -142,9 +162,10 @@ Panel {
     }
   }
 
-  component LightTile: Button {
+  component LightTile: PanelButton {
     id: tile
     required property var lamp
+    navigationId: "quick:" + lamp.id
     readonly property bool unavailable: lamp.reachable === false || root.lightIssues.includes(lamp.id)
     readonly property bool lit: lamp.on === true && !unavailable
     readonly property color lampColor: lamp.swatchHex || lamp.colorHex || "#e8d8ba"
@@ -289,6 +310,84 @@ Panel {
     temperatureSlider.value = Qt.binding(() => root.temperature)
   }
 
+  function keyboardItems(container, items) {
+    if (!container.visible) return
+    if (typeof container.keyboardActivate === "function") items.push(container)
+    for (const child of container.children) keyboardItems(child, items)
+  }
+
+  function currentKeyboardItem(items) {
+    return items.find(item => (item.navigationId || item) === keyboardTarget)
+  }
+
+  function revealKeyboardItem(item) {
+    // Reveal the item in its own list first, then in the panel itself.
+    for (let parent = item.parent; parent; parent = parent.parent) {
+      if (!(parent instanceof Flickable)) continue
+      const top = item.mapToItem(parent.contentItem, 0, 0).y
+      const bottom = top + item.height
+      if (top < parent.contentY) parent.contentY = top
+      else if (bottom > parent.contentY + parent.height) parent.contentY = bottom - parent.height
+    }
+  }
+
+  function moveKeyboard(dx, dy) {
+    if (editingSlider) {
+      const step = editingSlider.stepSize
+      sliderDraft = Math.max(editingSlider.from, Math.min(editingSlider.to,
+                    sliderDraft + (dx || -dy) * step))
+      return
+    }
+
+    const items = []
+    keyboardItems(content, items)
+    const current = currentKeyboardItem(items)
+    let next = items.find(item => item.enabled)
+    if (current) {
+      const origin = current.mapToItem(content, current.width / 2, current.height / 2)
+      const horizontal = dx * (Commons.I18n.rightToLeft ? -1 : 1)
+      let best = Infinity
+      next = null
+      for (const item of items) {
+        if (item === current || !item.enabled) continue
+        const point = item.mapToItem(content, item.width / 2, item.height / 2)
+        const forward = horizontal * (point.x - origin.x) + dy * (point.y - origin.y)
+        if (forward < 1) continue
+        const sideways = horizontal ? Math.abs(point.y - origin.y) : Math.abs(point.x - origin.x)
+        const span = horizontal ? current.height + item.height : current.width + item.width
+        const score = forward + sideways * 0.2 + Math.max(0, sideways - span / 2) * 4
+        if (score < best) {
+          best = score
+          next = item
+        }
+      }
+    }
+    if (!next) return
+    keyboardTarget = next.navigationId || next
+    revealKeyboardItem(next)
+  }
+
+  function activateKeyboard() {
+    const items = []
+    keyboardItems(content, items)
+    const item = currentKeyboardItem(items)
+    if (item && item.enabled) item.keyboardActivate()
+  }
+
+  function editSlider(slider) {
+    if (editingSlider === slider) {
+      editingSlider = null
+      if (sliderDraft !== slider.value) slider.committed(sliderDraft)
+    } else {
+      sliderDraft = slider.value
+      editingSlider = slider
+    }
+  }
+
+  function restoreKeyboardFocus() {
+    Qt.callLater(() => { if (opened) keys.forceActiveFocus() })
+  }
+
   function loadCinemaSettings() {
     if (!cinema || cinema.error) return
     cinemaBrightness = cinema.brightness
@@ -333,9 +432,9 @@ Panel {
     Qt.callLater(lightPicker.reset)
   }
   onTabChanged: {
-    expandedLightSection = ""
     expandedCinemaSection = ""
     if (popupScroll) popupScroll.contentY = 0
+    if (keyboardTarget) keyboardTarget = "tab:" + tab
   }
 
   implicitWidth: icon.implicitWidth
@@ -418,15 +517,17 @@ Panel {
   }
 
   onOpenedChanged: {
-    if (opened) refresh()
-    else {
+    if (opened) {
+      keyboardTarget = showingSetup ? null : "tab:" + tab
+      refresh()
+    } else {
       pairing = false
       pairRetry.stop()
       settingUp = false
       candidateFingerprint = ""
-      favoritesExpanded = false
-      expandedLightSection = ""
       expandedCinemaSection = ""
+      keyboardTarget = null
+      editingSlider = null
       if (popupScroll) popupScroll.contentY = 0
     }
   }
@@ -552,7 +653,12 @@ Panel {
       id: keys
       anchors.fill: parent
       blocked: ipInput.activeFocus || lightPicker.editingText || cinemaPicker.editingText
-      onCloseRequested: root.close()
+      onMoveRequested: function(dx, dy) { root.moveKeyboard(dx, dy) }
+      onActivateRequested: root.activateKeyboard()
+      onCloseRequested: {
+        if (root.editingSlider) root.editingSlider = null
+        else root.close()
+      }
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
       Flickable {
@@ -586,7 +692,8 @@ Panel {
             font.family: root.fontFamily
             font.pixelSize: Style.font.title
           }
-          trailingControl: Button {
+          trailingControl: PanelButton {
+            navigationId: "bridge-settings"
             visible: root.connected
             iconText: root.settingUp ? "←" : "\uf013"
             tooltipText: strings.t(root.settingUp ? "panel.back" : "panel.bridge")
@@ -644,19 +751,24 @@ Panel {
           PanelSectionHeader { text: "BRIDGE"; foreground: root.foreground; fontFamily: root.fontFamily }
           TextField {
             id: ipInput
+            hasCursor: root.keyboardTarget === ipInput
             width: parent.width
             placeholderText: "Bridge IP, e.g. 192.168.1.15"
             foreground: root.foreground
             font.family: root.fontFamily
             selectByMouse: true
             enabled: !root.busy && !root.pairing
-            Keys.onEscapePressed: root.close()
-            onAccepted: root.probeBridge()
+            function keyboardActivate() { forceActiveFocus() }
+            Keys.onEscapePressed: root.restoreKeyboardFocus()
+            onAccepted: {
+              root.probeBridge()
+              root.restoreKeyboardFocus()
+            }
           }
           Row {
             width: parent.width
             spacing: Style.space(8)
-            Button {
+            PanelButton {
               text: "Discover"
               bordered: true
               foreground: root.foreground
@@ -664,7 +776,7 @@ Panel {
               enabled: !root.busy && !root.pairing
               onClicked: root.run("discover", [])
             }
-            Button {
+            PanelButton {
               text: root.certificateChanged ? "Check new certificate" : "Connect"
               bordered: true
               foreground: root.foreground
@@ -680,8 +792,9 @@ Panel {
             spacing: Style.space(4)
             Repeater {
               model: root.discovered
-              Button {
+              PanelButton {
                 required property var modelData
+                navigationId: "bridge:" + modelData.ip
                 text: modelData.ip
                 selected: ipInput.text.trim() === modelData.ip
                 bordered: true
@@ -705,7 +818,7 @@ Panel {
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
             }
-            Button {
+            PanelButton {
               text: root.certificateChanged ? "Trust bridge again" : "Trust bridge"
               bordered: true
               foreground: root.foreground
@@ -714,7 +827,7 @@ Panel {
               onClicked: root.run("trust", [root.candidateIp, root.candidateFingerprint])
             }
           }
-          Button {
+          PanelButton {
             visible: !!root.bridgeState.trusted && !root.candidateFingerprint && !root.connected
             text: root.pairing ? "Waiting for button press …" : "Press button & pair"
             bordered: true
@@ -740,8 +853,9 @@ Panel {
                 {key: "lights", label: "Lights"}, {key: "scenes", label: "Scenes"},
                 {key: "cinema", label: strings.t("cinema.tab")}
               ]
-              Button {
+              PanelButton {
                 required property var modelData
+                navigationId: "tab:" + modelData.key
                 text: modelData.label
                 bordered: true
                 selected: root.tab === modelData.key
@@ -769,7 +883,7 @@ Panel {
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
             }
-            Button {
+            PanelButton {
               id: cinemaButton
               text: strings.t(root.cinemaActive ? "cinema.restore_short" : "cinema.start_short")
               tooltipText: root.cinemaAction
@@ -848,7 +962,7 @@ Panel {
               LightSlider {
                 width: parent.width
                 caption: strings.t("panel.brightness")
-                readout: Commons.I18n.formatNumber(Math.round(value)) + "%"
+                readout: Commons.I18n.formatNumber(Math.round(displayValue)) + "%"
                 from: 1
                 to: 100
                 stepSize: 1
@@ -861,6 +975,7 @@ Panel {
               }
               HuePicker {
                 id: cinemaPicker
+                keyboardTarget: root.keyboardTarget
                 width: parent.width
                 foreground: root.foreground
                 fontFamily: root.fontFamily
@@ -873,7 +988,7 @@ Panel {
                   root.errorText = ""
                 }
                 onInvalidColor: root.errorText = strings.t("panel.invalid_color")
-                onEditingCanceled: keys.forceActiveFocus()
+                onEditingDone: root.restoreKeyboardFocus()
               }
             }
             SectionButton {
@@ -900,8 +1015,9 @@ Panel {
                 columnSpacing: Style.space(4)
                 Repeater {
                   model: cinemaLightList.visible ? root.lights : []
-                  Button {
+                  PanelButton {
                     required property var modelData
+                    navigationId: "cinema-light:" + modelData.id
                     width: (cinemaLightRows.width - cinemaLightRows.columnSpacing) / 2
                     clip: true
                     leftAlign: true
@@ -928,7 +1044,7 @@ Panel {
             Row {
               visible: root.cinemaDraft
               spacing: Style.space(6)
-              Button {
+              PanelButton {
                 text: strings.t("cinema.save")
                 bordered: true
                 foreground: root.foreground
@@ -939,7 +1055,7 @@ Panel {
                   root.run("cinema", ["save", String(root.cinemaBrightness), "--color", root.cinemaColor].concat(ids))
                 }
               }
-              Button {
+              PanelButton {
                 text: strings.t("cinema.discard")
                 foreground: root.foreground
                 fontFamily: root.fontFamily
@@ -973,7 +1089,8 @@ Panel {
                   required property var modelData
                   width: sceneColumn.width
                   spacing: Style.space(4)
-                  Button {
+                  PanelButton {
+                    navigationId: "scene:" + modelData.id
                     width: parent.width - sceneStar.implicitWidth - parent.spacing
                     clip: true
                     leftAlign: true
@@ -986,8 +1103,9 @@ Panel {
                     enabled: root.online && !root.busy
                     onClicked: root.activateScene(modelData.id)
                   }
-                  Button {
+                  PanelButton {
                     id: sceneStar
+                    navigationId: "scene-star:" + modelData.id
                     text: root.isFavorite("scene", modelData.id) ? "★" : "☆"
                     tooltipText: "Toggle favorite"
                     foreground: root.foreground
@@ -1024,8 +1142,9 @@ Panel {
               rowSpacing: Style.space(3)
               Repeater {
                 model: root.groups
-                Button {
+                PanelButton {
                   required property var modelData
+                  navigationId: "group:" + modelData.id
                   width: (groupRows.width - groupRows.columnSpacing) / 2
                   clip: true
                   leftAlign: true
@@ -1067,7 +1186,8 @@ Panel {
                   required property var modelData
                   width: lightRows.width
                   spacing: Style.space(5)
-                  Button {
+                  PanelButton {
+                    navigationId: "light:" + modelData.id
                     width: parent.width - lightSwitch.implicitWidth - parent.spacing
                     clip: true
                     leftAlign: true
@@ -1081,8 +1201,9 @@ Panel {
                     fontFamily: root.fontFamily
                     onClicked: root.chosenLight = modelData.id
                   }
-                  Button {
+                  PanelButton {
                     id: lightSwitch
+                    navigationId: "light-switch:" + modelData.id
                     text: modelData.reachable === false || root.lightIssues.includes(modelData.id)
                           ? "×" : strings.t(modelData.on ? "panel.on" : "panel.off")
                     tooltipText: root.lightTooltip(modelData)
@@ -1126,7 +1247,7 @@ Panel {
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.title
               }
-              Button {
+              PanelButton {
                 id: groupStar
                 visible: root.tab === "groups" && root.group !== null
                 iconText: root.isFavorite("group", root.chosenGroup) ? "★" : "☆"
@@ -1138,7 +1259,7 @@ Panel {
                 enabled: root.online && !root.busy && !root.bridgeState.favoritesError
                 onClicked: root.toggleFavorite("group", root.chosenGroup)
               }
-              Button {
+              PanelButton {
                 id: cinemaShortcut
                 visible: root.tab === "all"
                 text: strings.t("cinema.tab")
@@ -1156,7 +1277,7 @@ Panel {
                 Accessible.name: root.cinemaAction
                 onClicked: root.toggleCinema()
               }
-              Button {
+              PanelButton {
                 id: scopeToggle
                 text: root.selected && root.selected.on ? "Turn off" : "Turn on"
                 bordered: true
@@ -1174,7 +1295,7 @@ Panel {
               visible: root.selected && root.selected.brightness != null
               width: parent.width
               caption: strings.t("panel.brightness")
-              readout: Commons.I18n.formatNumber(Math.round(value)) + "%"
+              readout: Commons.I18n.formatNumber(Math.round(displayValue)) + "%"
               from: 1
               to: 100
               stepSize: 1
@@ -1231,14 +1352,14 @@ Panel {
               text: strings.t("panel.white").arg(root.selected && root.selected.mixedTemperature ? strings.t("panel.mixed")
                     : root.selected && root.selected.mirek ? Commons.I18n.formatNumber(Math.round(root.temperature / 50) * 50) + " K"
                     : strings.t("panel.inactive"))
-              onClicked: root.expandedLightSection = expanded ? "" : "white"
+              onClicked: root.lightSections = Object.assign({}, root.lightSections, {[root.tab]: expanded ? "" : "white"})
             }
             LightSlider {
               id: temperatureSlider
               visible: root.tab !== "all" && root.canTemperature && root.expandedLightSection === "white"
               width: parent.width
               caption: strings.t("panel.white_range")
-              readout: Commons.I18n.formatNumber(Math.round(value / 50) * 50) + " K"
+              readout: Commons.I18n.formatNumber(Math.round(displayValue / 50) * 50) + " K"
               from: root.temperatureMin
               to: root.temperatureMax
               stepSize: 50
@@ -1251,7 +1372,7 @@ Panel {
               text: root.selected && root.selected.mixedColor ? strings.t("panel.color_mixed")
                     : root.selected && root.selected.whiteMode ? strings.t("panel.color_white") : strings.t("panel.color")
               onClicked: {
-                root.expandedLightSection = expanded ? "" : "color"
+                root.lightSections = Object.assign({}, root.lightSections, {[root.tab]: expanded ? "" : "color"})
                 if (!expanded) lightPicker.reset()
               }
               Rectangle {
@@ -1269,6 +1390,7 @@ Panel {
             }
             HuePicker {
               id: lightPicker
+              keyboardTarget: root.keyboardTarget
               visible: root.canColor && root.expandedLightSection === "color"
               width: parent.width
               foreground: root.foreground
@@ -1277,7 +1399,7 @@ Panel {
               enabled: root.online && !root.busy
               onPicked: function(hex) { root.setLight("color", hex) }
               onInvalidColor: root.errorText = strings.t("panel.invalid_color")
-              onEditingCanceled: keys.forceActiveFocus()
+              onEditingDone: root.restoreKeyboardFocus()
             }
           }
           Column {
@@ -1305,8 +1427,9 @@ Panel {
                 spacing: Style.space(2)
                 Repeater {
                   model: root.favoriteRows
-                  Button {
+                  PanelButton {
                     required property var modelData
+                    navigationId: "favorite:" + modelData.kind + ":" + modelData.item.id
                     width: favoriteColumn.width
                     clip: true
                     leftAlign: true

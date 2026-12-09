@@ -9,6 +9,7 @@ Column {
   required property string fontFamily
   property string referenceHex: "#ffac4b"
   property bool liveDraft: false
+  property var keyboardTarget: null
   readonly property bool editingText: hexInput.activeFocus
   readonly property bool validDraft: validHex(hexInput.text)
   property real hue: 0
@@ -18,7 +19,7 @@ Column {
 
   signal picked(string hex)
   signal invalidColor()
-  signal editingCanceled()
+  signal editingDone()
 
   spacing: Style.space(5)
 
@@ -60,15 +61,16 @@ Column {
   }
 
   function apply() {
-    if (!enabled) return
+    if (!enabled) return false
     const hex = hexInput.text.trim().toLowerCase()
     if (!validHex(hex)) {
       invalidColor()
-      return
+      return false
     }
     readHex(hex)
     hexInput.text = hex
     picked(hex)
+    return true
   }
 
   Component.onCompleted: reset()
@@ -185,6 +187,11 @@ Column {
     }
     TextField {
       id: hexInput
+      hasCursor: picker.keyboardTarget === hexInput
+      function keyboardActivate() {
+        forceActiveFocus()
+        selectAll()
+      }
       width: parent.width - height - parent.spacing - (applyButton.visible ? applyButton.width + parent.spacing : 0)
       anchors.verticalCenter: parent.verticalCenter
       maximumLength: 7
@@ -194,17 +201,19 @@ Column {
       selectByMouse: true
       Keys.onEscapePressed: {
         picker.reset()
-        picker.editingCanceled()
+        picker.editingDone()
       }
       onTextEdited: {
         const hex = text.toLowerCase()
         picker.readHex(hex)
         if (picker.liveDraft && picker.validHex(hex)) picker.picked(hex)
       }
-      onAccepted: picker.apply()
+      onAccepted: if (picker.apply()) picker.editingDone()
     }
     Button {
       id: applyButton
+      hasCursor: picker.keyboardTarget === applyButton
+      function keyboardActivate() { clicked() }
       visible: !picker.liveDraft
       text: "Set color"
       bordered: true

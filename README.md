@@ -34,6 +34,12 @@ You’ll need the Quickshell-based `omarchy-shell`, Python 3.11 or newer, and a 
 - **Scenes and favorites:** Recall existing Hue scenes. Star a scene or group to pin it under **Favorites** on **All**.
 - **Unreachable lamps:** An amber × marks a lamp that isn’t responding. The other lights stay controllable.
 
+### Keyboard controls
+
+- **Arrow keys** move the highlighted selection. **Enter** or **Space** activates it.
+- On a slider, press **Enter**, adjust with the arrows, and press **Enter** again to apply. On a HEX field, press **Enter** to edit and again to apply.
+- **Escape** leaves an editor or closes the panel. **Color** and **Favorites** keep their expanded state when you reopen the panel.
+
 ### Set up Cinema
 
 In the **Cinema** tab, open **Ambient light** to choose a color and brightness, or **Lights to turn off** to choose which lamps go dark. Save the settings, then click **Cinema** beside the home power button on **All**. The default is dark red (`#800000`) at **5%**; lights named `Couch`, `Bar`, and `Kueche` are selected to turn off. Adjustable white-only bulbs just dim; non-dimmable devices stay as they are unless selected to turn off.
