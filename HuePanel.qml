@@ -11,6 +11,8 @@ Panel {
   id: root
   moduleName: "local.hue"
   ipcTarget: "local.hue"
+  // The panel answers its IPC target itself, with the lighting commands below.
+  manageIpc: false
 
   readonly property string helper: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omarchy/plugins/local.hue/hue.py"
   readonly property color foreground: (bar && bar.foreground) || Commons.Color.foreground
@@ -53,15 +55,60 @@ Panel {
   readonly property var favorites: bridgeState.favorites || []
   readonly property var cinema: bridgeState.cinema || null
   readonly property bool cinemaActive: cinema !== null && cinema.phase === "active"
+  // An interrupted start keeps its restore journal; offer Restore alongside a retry.
+  readonly property bool cinemaPending: cinema !== null && (cinema.phase === "partial" || cinema.phase === "applying")
   readonly property bool canUseCinema: online && !busy && cinema !== null && !cinema.error
   readonly property bool cinemaNeedsSave: !cinemaActive && cinemaDraft
   readonly property string cinemaAction: strings.t(cinemaActive ? "cinema.restore" : "cinema.start")
   readonly property string cinemaStatus: strings.t(busy && actionProc.kind === "cinema" ? "cinema.working"
-      : cinemaActive ? "cinema.active" : cinema && cinema.phase === "partial" ? "cinema.incomplete" : "cinema.off")
+      : cinemaActive ? "cinema.active" : cinemaPending ? "cinema.incomplete" : "cinema.off")
   property int cinemaBrightness: 5
   property string cinemaColor: "#800000"
   property var cinemaLightsOff: []
   property bool cinemaDraft: false
+
+  // Live updates from the bridge event stream; polling is only the fallback.
+  property bool watchConnected: false
+  property int watchFailures: 0
+  property real lastRelocate: 0
+  // A slider change made while another command runs is sent right after it.
+  property var queuedSet: null
+  // Whole-home brightness from the bar wheel and IPC, before the bridge confirms it.
+  property real pendingHome: -1
+  property real wheelAngle: 0
+  property string sceneGroup: ""
+  property string sceneFilter: ""
+  property real now: Date.now()
+  property var nightlightOn: null
+  property bool nightlightApplyNext: false
+  property bool themeApplyNext: false
+  // Only one bar copy (the IPC leader) runs automations, so they fire once.
+  readonly property bool leader: ipc.enabled
+  readonly property var prefs: bridgeState.prefs || ({fadeMs: 0, followNightlight: false, themeSync: "", themeAccent: ""})
+  readonly property var sleepTimer: bridgeState.sleep || null
+  readonly property int sleepMinutesLeft: sleepTimer ? Math.max(0, Math.ceil((sleepTimer.endsAt * 1000 - now) / 60000)) : 0
+  readonly property int litCount: lights.filter(light => light.on === true && light.reachable !== false).length
+  readonly property string bridgeIp: bridgeState.ip || ""
+  readonly property string accentHex: colorHex(Commons.Color.accent)
+  readonly property bool themeUsable: Math.max(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b) > 0.05
+  readonly property string themeTarget: tab === "all" ? "all:home" : tab === "groups" && chosenGroup ? "group:" + chosenGroup : ""
+  readonly property bool followingTheme: themeTarget !== "" && prefs.themeSync === themeTarget
+  readonly property var sceneGroups: groups.filter(g => scenes.some(s => s.group === g.id))
+  readonly property string activeSceneGroup: sceneGroups.some(g => g.id === sceneGroup) ? sceneGroup : ""
+  readonly property var visibleScenes: scenes.filter(s => (!activeSceneGroup || s.group === activeSceneGroup)
+      && (!sceneFilter || (s.groupName + " " + s.name).toLowerCase().includes(sceneFilter.trim().toLowerCase())))
+  readonly property string bulbGlyph: String.fromCodePoint(0xF06E8)
+  readonly property string barTooltip: {
+    if (certificateChanged) return "Hue · Certificate changed"
+    if (!connected) return "Hue · Set up"
+    if (!online) return "Hue · Offline"
+    let text = "Hue · " + (litCount ? strings.t("bar.lit").arg(Commons.I18n.formatNumber(litCount)).arg(Commons.I18n.formatNumber(lights.length))
+        + (bridgeState.on && bridgeState.brightness != null ? " · " + Commons.I18n.formatNumber(Math.round(bridgeState.brightness)) + "%" : "")
+        : strings.t("bar.all_off"))
+    if (cinemaActive) text += " · " + strings.t("cinema.tab")
+    if (sleepTimer) text += " · " + strings.t("sleep.short").arg(Commons.I18n.formatNumber(sleepMinutesLeft))
+    return text + "\n" + strings.t("bar.hint")
+  }
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -90,8 +137,12 @@ Panel {
     property string caption: ""
     property string readout: ""
     property bool movedWhilePressed: false
+    property real wheelStep: stepSize * 5
+    property bool wheelActive: false
+    property real wheelDraft: 0
+    property real wheelAngle: 0
     readonly property bool keyboardEditing: root.editingSlider === control
-    readonly property real displayValue: keyboardEditing ? root.sliderDraft : value
+    readonly property real displayValue: keyboardEditing ? root.sliderDraft : wheelActive ? wheelDraft : value
     readonly property real displayPosition: to > from ? (displayValue - from) / (to - from) : 0
     signal committed(real level)
     focusPolicy: Qt.NoFocus
@@ -99,7 +150,7 @@ Panel {
     implicitHeight: Style.space(28)
     hoverEnabled: true
     opacity: root.online ? 1 : 0.6
-    enabled: root.online && !root.busy
+    enabled: root.online
     Accessible.name: caption
     function keyboardActivate() { root.editSlider(control) }
     onEnabledChanged: if (!enabled && keyboardEditing) root.editingSlider = null
@@ -138,6 +189,39 @@ Panel {
          * (control.availableWidth - width)
       y: control.topPadding + 1
       color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.8)
+    }
+    MouseArea {
+      // The wheel adjusts the slider instead of scrolling the panel, and sends
+      // one command once the wheel rests.
+      anchors.fill: parent
+      acceptedButtons: Qt.NoButton
+      onWheel: function(wheel) {
+        control.wheelAngle += wheel.angleDelta.y !== 0 ? wheel.angleDelta.y : -wheel.angleDelta.x
+        const steps = Math.trunc(control.wheelAngle / 120)
+        if (!steps) return
+        control.wheelAngle -= steps * 120
+        const base = control.wheelActive ? control.wheelDraft : control.value
+        control.wheelDraft = Math.max(control.from, Math.min(control.to, base + steps * control.wheelStep))
+        control.wheelActive = true
+        wheelRelease.stop()
+        wheelCommit.restart()
+      }
+    }
+    Timer {
+      id: wheelCommit
+      interval: 350
+      onTriggered: {
+        if (control.enabled && control.visible) control.committed(control.wheelDraft)
+        wheelRelease.restart()
+      }
+    }
+    Timer {
+      id: wheelRelease
+      interval: 1800
+      onTriggered: {
+        control.wheelActive = false
+        control.wheelAngle = 0
+      }
     }
     Text {
       anchors.left: parent.left
@@ -290,6 +374,20 @@ Panel {
     }
   }
 
+  component SwatchBar: Row {
+    id: swatchRow
+    property var colors: []
+    Repeater {
+      model: swatchRow.colors
+      Rectangle {
+        required property var modelData
+        width: swatchRow.width / Math.max(1, swatchRow.colors.length)
+        height: swatchRow.height
+        color: modelData
+      }
+    }
+  }
+
   onLightsChanged: {
     // Keep the tiles alive across status refreshes so power changes can animate.
     const ids = lights.map(lamp => lamp.id)
@@ -332,6 +430,10 @@ Panel {
   }
 
   function moveKeyboard(dx, dy) {
+    if (editingSlider && typeof editingSlider.keyboardAdjust === "function") {
+      editingSlider.keyboardAdjust(dx * (Commons.I18n.rightToLeft ? -1 : 1), dy)
+      return
+    }
     if (editingSlider) {
       const step = editingSlider.stepSize
       sliderDraft = Math.max(editingSlider.from, Math.min(editingSlider.to,
@@ -374,14 +476,191 @@ Panel {
     if (item && item.enabled) item.keyboardActivate()
   }
 
-  function editSlider(slider) {
-    if (editingSlider === slider) {
+  function editSlider(item) {
+    if (editingSlider === item) {
       editingSlider = null
-      if (sliderDraft !== slider.value) slider.committed(sliderDraft)
+      if (typeof item.keyboardCommit === "function") item.keyboardCommit()
+      else if (sliderDraft !== item.value) item.committed(sliderDraft)
     } else {
-      sliderDraft = slider.value
-      editingSlider = slider
+      if (editingSlider) cancelEditor()
+      if (typeof item.keyboardBegin === "function") item.keyboardBegin()
+      else sliderDraft = item.value
+      editingSlider = item
     }
+  }
+
+  function cancelEditor() {
+    const item = editingSlider
+    editingSlider = null
+    if (item && typeof item.keyboardCancel === "function") item.keyboardCancel()
+  }
+
+  function colorHex(color) {
+    return "#" + [color.r, color.g, color.b].map(channel =>
+      Math.round(channel * 255).toString(16).padStart(2, "0")).join("")
+  }
+
+  function notify(title, body) {
+    Quickshell.execDetached(["notify-send", "-a", "Hue", title, body || ""])
+  }
+
+  function showOsd(args) {
+    Quickshell.execDetached(["omarchy-osd", "-i", bulbGlyph].concat(args))
+  }
+
+  function setPref(key, value) {
+    if (busy) return
+    if (key === "followNightlight" && value) nightlightApplyNext = true
+    if (key === "themeSync" && value) themeApplyNext = true
+    run("prefs", ["set", key, String(value)])
+  }
+
+  function startSleep(minutes) {
+    if (online && !busy && target) run("sleep", ["start", scope, target, String(minutes)])
+  }
+
+  function toggleHome() {
+    if (!online || busy || !bridgeState.home) return
+    const on = !(bridgeState.on === true)
+    setLight("on", on, "all", "home")
+    showOsd(["-m", strings.t(on ? "osd.on" : "osd.off")])
+  }
+
+  // Bar wheel and IPC: step from the level not yet confirmed by the bridge,
+  // so quick repeated steps add up, and send one command when they rest.
+  function nudgeHome(amount) {
+    if (!online || !bridgeState.home) return -1
+    const base = pendingHome >= 0 ? pendingHome : bridgeState.on ? (bridgeState.brightness || 0) : 0
+    if (base <= 0 && amount < 0) return 0
+    pendingHome = Math.max(1, Math.min(100, Math.round(base + amount)))
+    homeCommit.restart()
+    homeRelease.restart()
+    showOsd(["-p", String(pendingHome)])
+    return pendingHome
+  }
+
+  function wheelHome(delta) {
+    wheelAngle += delta
+    const steps = Math.trunc(wheelAngle / 120)
+    if (!steps) return
+    wheelAngle -= steps * 120
+    nudgeHome(steps * 5)
+  }
+
+  function startWatch() {
+    if (connected && !certificateChanged && !watcher.running) watcher.running = true
+  }
+
+  function restartWatch() {
+    watchFailures = 0
+    if (watcher.running) watcher.running = false
+    else if (connected) watchRetry.restart()
+  }
+
+  function handleWatchLine(line) {
+    const message = readResult(line)
+    if (message.connected) {
+      watchConnected = true
+      watchFailures = 0
+      eventRefresh.restart()
+    } else if (message.changed) eventRefresh.restart()
+  }
+
+  function readNightlight(text) {
+    const match = /^\s*([0-9]+)\s*$/.exec(String(text))
+    if (!match) return
+    const night = Number(match[1]) < 6000
+    if (nightlightOn === null && !nightlightApplyNext) {
+      nightlightOn = night
+      return
+    }
+    if (night === nightlightOn && !nightlightApplyNext) return
+    if (!online || busy) return
+    nightlightOn = night
+    nightlightApplyNext = false
+    run("set", ["all", "home", "white_lit", String(night ? 2700 : 4000)])
+  }
+
+  function checkTheme() {
+    const sync = prefs.themeSync
+    if (!sync || !leader || !online || !themeUsable) return
+    if (accentHex === prefs.themeAccent && !themeApplyNext) return
+    if (busy) {
+      themeCheck.restart()
+      return
+    }
+    const parts = sync.split(":")
+    if (parts[0] === "group" && !groups.some(g => g.id === parts[1])) return
+    themeApplyNext = false
+    run("set", [parts[0], parts[1], "theme", accentHex])
+  }
+
+  // IPC commands for keybindings: omarchy-shell local.hue <command> <argument>
+  function ipcBlocked() {
+    return !connected ? "not paired" : !online ? "offline" : busy ? "busy" : ""
+  }
+
+  function ipcLights(state) {
+    const blocked = ipcBlocked()
+    if (blocked) return blocked
+    const on = state === "toggle" ? !(bridgeState.on === true) : state === "on" ? true : state === "off" ? false : null
+    if (on === null) return "usage: lights on|off|toggle"
+    setLight("on", on, "all", "home")
+    showOsd(["-m", strings.t(on ? "osd.on" : "osd.off")])
+    return on ? "on" : "off"
+  }
+
+  function ipcBrightness(value) {
+    if (!connected || !online) return ipcBlocked()
+    const match = /^([+-]?)([0-9]{1,3})%?$/.exec(String(value).trim())
+    if (!match) return "usage: brightness 40|+10|-10"
+    const amount = Number(match[2])
+    let level
+    if (match[1]) level = nudgeHome(match[1] === "+" ? amount : -amount)
+    else {
+      const current = pendingHome >= 0 ? pendingHome : bridgeState.on ? (bridgeState.brightness || 0) : 0
+      level = nudgeHome(Math.max(1, Math.min(100, amount)) - current)
+    }
+    return level > 0 ? String(level) : "off"
+  }
+
+  function ipcScene(name) {
+    const blocked = ipcBlocked()
+    if (blocked) return blocked
+    const query = String(name).trim().toLowerCase()
+    const matches = scenes.filter(s => s.name.toLowerCase() === query
+                                       || (s.groupName + "/" + s.name).toLowerCase() === query)
+    if (matches.length !== 1) return matches.length ? "ambiguous: use Group/Scene" : "scene not found"
+    activateScene(matches[0].id)
+    return matches[0].groupName + "/" + matches[0].name
+  }
+
+  function ipcCinema(action) {
+    const blocked = ipcBlocked()
+    if (blocked) return blocked
+    if (!canUseCinema) return cinema && cinema.error ? cinema.error : "unavailable"
+    const start = action === "toggle" ? !cinemaActive : action === "start" ? true
+        : action === "stop" || action === "restore" ? false : null
+    if (start === null) return "usage: cinema toggle|start|stop"
+    if (start && cinemaNeedsSave) return "save the Cinema settings first"
+    if (start ? cinemaActive : !cinemaActive && !cinemaPending) return start ? "already on" : "already off"
+    run("cinema", [start ? "start" : "restore"])
+    showOsd(["-m", strings.t(start ? "cinema.active" : "cinema.off")])
+    return start ? "start" : "restore"
+  }
+
+  function ipcSleep(minutes) {
+    const blocked = ipcBlocked()
+    if (blocked) return blocked
+    if (minutes === "cancel") {
+      if (!sleepTimer) return "no sleep timer"
+      run("sleep", ["cancel"])
+      return "cancel"
+    }
+    if (!/^(10|30|60)$/.test(String(minutes))) return "usage: sleep 10|30|60|cancel"
+    if (!(bridgeState.on === true)) return "all lights are off"
+    run("sleep", ["start", "all", "home", String(minutes)])
+    return minutes + " min"
   }
 
   function restoreKeyboardFocus() {
@@ -401,6 +680,16 @@ Panel {
   }
 
   onCinemaChanged: if (!cinemaDraft) loadCinemaSettings()
+  readonly property var notice: {
+    const cinemaTab = tab === "all" || tab === "cinema"
+    if (errorText) return {text: errorText, urgent: true}
+    if (actionNotice) return {text: actionNotice, urgent: false}
+    if (cinemaTab && cinema && cinema.error) return {text: cinema.error, urgent: true}
+    if (cinemaTab && cinemaNeedsSave) return {text: strings.t("cinema.unsaved"), urgent: false}
+    if (tab !== "lights" && tab !== "cinema" && bridgeState.favoritesError)
+      return {text: bridgeState.favoritesError, urgent: true}
+    return {text: "", urgent: false}
+  }
   readonly property var favoriteRows: favorites.map(function(f) {
     const item = (f.kind === "scene" ? scenes : groups).find(function(x) { return x.id === f.id })
     return item ? {kind: f.kind, item: item} : null
@@ -432,6 +721,7 @@ Panel {
     Qt.callLater(lightPicker.reset)
   }
   onTabChanged: {
+    cancelEditor()
     expandedCinemaSection = ""
     if (popupScroll) popupScroll.contentY = 0
     if (keyboardTarget) keyboardTarget = "tab:" + tab
@@ -461,6 +751,11 @@ Panel {
       if (certificateChanged) return
       bridgeState = Object.assign({}, bridgeState, {paired: true, offline: true, ip: next.ip || bridgeState.ip})
       statusMessage = next.message || "Bridge unavailable."
+      // The bridge may have a new DHCP address; look for it by its certificate.
+      if (!relocateProc.running && Date.now() - lastRelocate > 300000) {
+        lastRelocate = Date.now()
+        relocateProc.running = true
+      }
       return
     }
     if (!next.ip && bridgeState.ip) next.ip = bridgeState.ip
@@ -499,8 +794,14 @@ Panel {
   }
 
   function setLight(operation, value, scopeName, id) {
-    if (!online || busy || !(id || target)) return
-    run("set", [scopeName || scope, id || target, operation, String(value)])
+    if (!online || !(id || target)) return
+    const args = [scopeName || scope, id || target, operation, String(value)]
+    if (busy) {
+      // Keep the latest slider value and send it when the running command ends.
+      if (operation === "brightness" || operation === "temperature") queuedSet = args
+      return
+    }
+    run("set", args)
   }
 
   function startPair() {
@@ -521,13 +822,13 @@ Panel {
       keyboardTarget = showingSetup ? null : "tab:" + tab
       refresh()
     } else {
-      pairing = false
-      pairRetry.stop()
+      // Pairing keeps waiting for the bridge button while the panel is closed.
       settingUp = false
       candidateFingerprint = ""
       expandedCinemaSection = ""
       keyboardTarget = null
-      editingSlider = null
+      cancelEditor()
+      sceneSearch.text = ""
       if (popupScroll) popupScroll.contentY = 0
     }
   }
@@ -558,7 +859,11 @@ Panel {
     id: actionProc
     property string kind: ""
     onExited: {
-      if (kind === "set" || kind === "recall" || kind === "pair" || kind === "trust" || kind === "cinema")
+      if (root.queuedSet) {
+        const next = root.queuedSet
+        root.queuedSet = null
+        Qt.callLater(() => root.run("set", next))
+      } else if (kind === "set" || kind === "recall" || kind === "pair" || kind === "trust" || kind === "cinema" || kind === "sleep")
         Qt.callLater(root.refresh)
     }
     stdout: StdioCollector {
@@ -569,6 +874,7 @@ Panel {
           root.errorText = result.error
           root.pairing = false
           if (actionProc.kind === "set") root.syncLightSliders()
+          if (actionProc.kind === "pair" && !root.opened) root.notify(strings.t("pair.failed"), result.error)
           if (actionProc.kind === "trust") {
             root.candidateFingerprint = ""
             root.infoText = ""
@@ -594,15 +900,20 @@ Panel {
           if (result.paired) {
             root.pairing = false
             root.infoText = "Pairing complete."
+            if (!root.opened) root.notify(strings.t("pair.done"), "")
             Qt.callLater(root.refresh)
           } else if (result.waiting && root.pairing) {
             root.pairAttempts++
             if (root.pairAttempts >= 22) {
               root.pairing = false
               root.errorText = "Pairing timed out. Try again and press the bridge button."
+              if (!root.opened) root.notify(strings.t("pair.failed"), root.errorText)
             } else pairRetry.restart()
           }
-        } else if (actionProc.kind === "set" || actionProc.kind === "recall" || actionProc.kind === "favorite" || actionProc.kind === "cinema") {
+        } else if (actionProc.kind === "prefs") {
+          if (result.prefs) root.bridgeState = Object.assign({}, root.bridgeState, {prefs: result.prefs})
+        } else if (actionProc.kind === "set" || actionProc.kind === "recall" || actionProc.kind === "favorite"
+                   || actionProc.kind === "cinema" || actionProc.kind === "sleep") {
           if (result.state) root.applyState(result.state)
           if (result.lightIssues) root.lightIssues = result.lightIssues
           if (actionProc.kind === "set" && result.lightIssues) root.syncLightSliders()
@@ -623,20 +934,136 @@ Panel {
     onTriggered: if (root.pairing && !root.busy) root.run("pair", [])
   }
   Timer {
-    interval: 5000
+    // With the event stream up, polling only backs it up; without it, the
+    // closed panel still refreshes now and then so the bar icon stays current.
+    interval: root.opened ? (root.watchConnected ? 30000 : 5000) : 60000
     repeat: true
-    running: root.opened && (root.connected || !!root.bridgeState.trusted)
+    running: (root.connected || !!root.bridgeState.trusted) && (root.opened || !root.watchConnected)
     onTriggered: if (!status.running) root.refresh()
+  }
+
+  Process {
+    id: watcher
+    command: ["python3", root.helper, "watch"]
+    stdout: SplitParser { onRead: function(line) { root.handleWatchLine(line) } }
+    onExited: {
+      root.watchConnected = false
+      root.watchFailures++
+      if (root.connected) watchRetry.restart()
+    }
+  }
+  Timer {
+    id: watchRetry
+    interval: Math.min(60000, 2000 * Math.pow(2, Math.min(root.watchFailures, 5)))
+    onTriggered: root.startWatch()
+  }
+  Timer {
+    id: eventRefresh
+    interval: 250
+    onTriggered: {
+      if (status.running || root.busy) restart()
+      else root.refresh()
+    }
+  }
+  onConnectedChanged: connected ? startWatch() : (watcher.running = false)
+  onBridgeIpChanged: restartWatch()
+
+  Process {
+    id: relocateProc
+    command: ["python3", root.helper, "relocate"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        const result = root.readResult(text)
+        if (!result.relocated) return
+        root.bridgeState = Object.assign({}, root.bridgeState, {ip: result.ip})
+        root.actionNotice = strings.t("panel.relocated").arg(result.ip)
+        Qt.callLater(root.refresh)
+      }
+    }
+  }
+
+  Timer {
+    id: homeCommit
+    interval: 300
+    onTriggered: if (root.pendingHome > 0) root.setLight("brightness", root.pendingHome, "all", "home")
+  }
+  Timer {
+    id: homeRelease
+    interval: 2500
+    onTriggered: {
+      root.pendingHome = -1
+      root.wheelAngle = 0
+    }
+  }
+  Timer {
+    interval: 20000
+    repeat: true
+    triggeredOnStart: true
+    running: !!root.sleepTimer
+    onTriggered: root.now = Date.now()
+  }
+
+  Process {
+    id: nightlightProbe
+    command: ["hyprctl", "hyprsunset", "temperature"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.readNightlight(text)
+    }
+  }
+  Timer {
+    interval: 10000
+    repeat: true
+    triggeredOnStart: true
+    running: root.prefs.followNightlight && root.leader && root.connected
+    onTriggered: if (!nightlightProbe.running) nightlightProbe.running = true
+    onRunningChanged: if (!running) root.nightlightOn = null
+  }
+
+  Timer {
+    id: themeCheck
+    interval: 1500
+    onTriggered: root.checkTheme()
+  }
+  onAccentHexChanged: themeCheck.restart()
+  onPrefsChanged: if (prefs.themeSync) themeCheck.restart()
+
+  ShellIpc {
+    id: ipc
+    target: root.ipcTarget
+
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    function status(): string {
+      return JSON.stringify({connected: root.connected, online: root.online, lit: root.litCount,
+                             lights: root.lights.length, brightness: root.bridgeState.brightness || null,
+                             cinema: root.cinemaActive, sleepMinutes: root.sleepTimer ? root.sleepMinutesLeft : 0})
+    }
+    function lights(state: string): string { return root.ipcLights(state) }
+    function brightness(value: string): string { return root.ipcBrightness(value) }
+    function scene(name: string): string { return root.ipcScene(name) }
+    function cinema(action: string): string { return root.ipcCinema(action) }
+    function sleep(minutes: string): string { return root.ipcSleep(minutes) }
   }
 
   BarIconButton {
     id: icon
     anchors.fill: parent
     bar: root.bar
-    text: "\uf0eb"
-    tooltipText: root.certificateChanged ? "Hue · Certificate changed"
-      : "Hue · " + (root.connected ? (root.online ? "Connected" : "Offline") : "Set up")
-    onPressed: root.toggle()
+    text: !root.connected ? String.fromCodePoint(0xF0335)
+      : !root.online ? String.fromCodePoint(0xF0E50)
+      : root.litCount > 0 ? root.bulbGlyph : String.fromCodePoint(0xF0336)
+    dimmed: root.connected && !root.online
+    tooltipText: root.barTooltip
+    onPressed: function(button) {
+      if (button === Qt.MiddleButton) root.toggleHome()
+      else root.toggle()
+    }
+    onWheelMoved: function(delta) { root.wheelHome(delta) }
   }
 
   KeyboardPanel {
@@ -652,11 +1079,11 @@ Panel {
     PanelKeyCatcher {
       id: keys
       anchors.fill: parent
-      blocked: ipInput.activeFocus || lightPicker.editingText || cinemaPicker.editingText
+      blocked: ipInput.activeFocus || sceneSearch.activeFocus || lightPicker.editingText || cinemaPicker.editingText
       onMoveRequested: function(dx, dy) { root.moveKeyboard(dx, dy) }
       onActivateRequested: root.activateKeyboard()
       onCloseRequested: {
-        if (root.editingSlider) root.editingSlider = null
+        if (root.editingSlider) root.cancelEditor()
         else root.close()
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
@@ -839,6 +1266,68 @@ Panel {
         }
 
         Column {
+          visible: root.connected && root.settingUp && !root.candidateFingerprint
+          width: parent.width
+          spacing: Style.space(6)
+          PanelSeparator { width: parent.width; foreground: root.foreground }
+          PanelSectionHeader { text: strings.t("prefs.title"); foreground: root.foreground; fontFamily: root.fontFamily }
+          Row {
+            width: parent.width
+            spacing: Style.space(4)
+            Text {
+              anchors.verticalCenter: parent.verticalCenter
+              width: Math.max(implicitWidth, Style.space(80))
+              text: strings.t("prefs.fade")
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+            Repeater {
+              model: [{ms: 0, label: "prefs.fade_default"}, {ms: 1000, label: "prefs.fade_smooth"}, {ms: 3000, label: "prefs.fade_slow"}]
+              PanelButton {
+                required property var modelData
+                navigationId: "fade:" + modelData.ms
+                text: strings.t(modelData.label)
+                bordered: true
+                selected: root.prefs.fadeMs === modelData.ms
+                horizontalPadding: Style.space(6)
+                verticalPadding: Style.space(3)
+                fontSize: Style.font.bodySmall
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: root.online && !root.busy
+                onClicked: root.setPref("fadeMs", modelData.ms)
+              }
+            }
+          }
+          PanelButton {
+            navigationId: "pref-nightlight"
+            width: parent.width
+            leftAlign: true
+            iconText: root.prefs.followNightlight ? "☑" : "☐"
+            text: strings.t("prefs.nightlight")
+            tooltipText: strings.t("prefs.nightlight_hint")
+            selected: root.prefs.followNightlight
+            fontSize: Style.font.bodySmall
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            enabled: root.online && !root.busy
+            onClicked: root.setPref("followNightlight", !root.prefs.followNightlight)
+          }
+          Text {
+            width: parent.width
+            text: strings.t("prefs.nightlight_hint")
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+            color: root.foreground
+            opacity: 0.65
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+        }
+
+        Column {
           visible: !root.showingSetup
           width: parent.width
           spacing: Style.space(7)
@@ -875,6 +1364,7 @@ Panel {
             spacing: Style.space(8)
             Text {
               width: parent.width - cinemaButton.width - parent.spacing
+                     - (cinemaRestoreButton.visible ? cinemaRestoreButton.width + parent.spacing : 0)
               anchors.verticalCenter: cinemaButton.verticalCenter
               textFormat: Text.PlainText
               text: root.cinemaStatus
@@ -897,17 +1387,28 @@ Panel {
               enabled: root.canUseCinema && !root.cinemaNeedsSave
               onClicked: root.toggleCinema()
             }
+            PanelButton {
+              id: cinemaRestoreButton
+              visible: root.cinemaPending
+              text: strings.t("cinema.restore_short")
+              tooltipText: strings.t("cinema.restore")
+              bordered: true
+              horizontalPadding: Style.space(7)
+              verticalPadding: Style.space(4)
+              fontSize: Style.font.bodySmall
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              enabled: root.canUseCinema
+              onClicked: root.run("cinema", ["restore"])
+            }
           }
           Text {
             visible: text !== ""
             width: parent.width
-            text: root.errorText || root.actionNotice ||
-                  ((root.tab === "all" || root.tab === "cinema") && root.cinema ? root.cinema.error || "" : "") ||
-                  ((root.tab === "all" || root.tab === "cinema") && root.cinemaNeedsSave ? strings.t("cinema.unsaved") : "") ||
-                  (root.tab !== "lights" && root.tab !== "cinema" ? root.bridgeState.favoritesError || "" : "")
+            text: root.notice.text
             textFormat: Text.PlainText
             wrapMode: Text.WordWrap
-            color: !root.errorText && (root.actionNotice || root.cinemaNeedsSave) ? root.foreground : root.urgent
+            color: root.notice.urgent ? root.urgent : root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
           }
@@ -982,6 +1483,8 @@ Panel {
                 referenceHex: root.cinemaColor
                 liveDraft: true
                 enabled: root.canUseCinema && !root.cinemaActive
+                editingItem: root.editingSlider
+                onEditRequested: function(item) { root.editSlider(item) }
                 onPicked: function(hex) {
                   root.cinemaColor = hex
                   root.cinemaDraft = true
@@ -1069,6 +1572,47 @@ Panel {
             }
           }
 
+          Flow {
+            visible: root.tab === "scenes" && root.sceneGroups.length > 1
+            width: parent.width
+            spacing: Style.space(4)
+            Repeater {
+              model: [{id: "", name: strings.t("scenes.all")}].concat(root.sceneGroups.map(g => ({id: g.id, name: g.name})))
+              PanelButton {
+                required property var modelData
+                navigationId: "scene-group:" + modelData.id
+                text: modelData.name
+                bordered: true
+                selected: root.activeSceneGroup === modelData.id
+                horizontalPadding: Style.space(6)
+                verticalPadding: Style.space(3)
+                fontSize: Style.font.bodySmall
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                onClicked: root.sceneGroup = modelData.id
+              }
+            }
+          }
+          TextField {
+            id: sceneSearch
+            visible: root.tab === "scenes" && root.scenes.length > 6
+            hasCursor: root.keyboardTarget === sceneSearch
+            width: parent.width
+            placeholderText: strings.t("scenes.search")
+            foreground: root.foreground
+            font.family: root.fontFamily
+            selectByMouse: true
+            function keyboardActivate() { forceActiveFocus() }
+            onTextChanged: root.sceneFilter = text
+            Keys.onEscapePressed: {
+              text = ""
+              root.restoreKeyboardFocus()
+            }
+            onAccepted: {
+              if (root.visibleScenes.length === 1) root.activateScene(root.visibleScenes[0].id)
+              root.restoreKeyboardFocus()
+            }
+          }
           Flickable {
             id: sceneList
             visible: root.tab === "scenes"
@@ -1084,7 +1628,7 @@ Panel {
               width: sceneList.width - Style.space(9)
               spacing: Style.space(3)
               Repeater {
-                model: root.scenes
+                model: root.visibleScenes
                 Row {
                   required property var modelData
                   width: sceneColumn.width
@@ -1095,8 +1639,8 @@ Panel {
                     clip: true
                     leftAlign: true
                     fontSize: Style.font.bodySmall
-                    text: modelData.groupName + " · " + modelData.name
-                    tooltipText: text
+                    text: root.activeSceneGroup ? modelData.name : modelData.groupName + " · " + modelData.name
+                    tooltipText: modelData.groupName + " · " + modelData.name
                     selected: modelData.active !== "inactive"
                     foreground: root.foreground
                     fontFamily: root.fontFamily
@@ -1118,10 +1662,12 @@ Panel {
             }
           }
           Text {
-            visible: root.tab === "scenes" && root.scenes.length === 0
-            text: "No scenes found on this bridge."
+            visible: root.tab === "scenes" && root.visibleScenes.length === 0
+            text: root.scenes.length ? strings.t("scenes.none") : "No scenes found on this bridge."
+            textFormat: Text.PlainText
             color: root.foreground
             font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
           }
           Flickable {
             id: groupList
@@ -1158,6 +1704,18 @@ Panel {
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   onClicked: root.chosenGroup = modelData.id
+                  SwatchBar {
+                    // The colors of the lamps lit in this group.
+                    visible: modelData.on === true && colors.length > 0
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.leftMargin: Style.space(4)
+                    anchors.rightMargin: Style.space(4)
+                    anchors.bottomMargin: Style.space(2)
+                    height: Style.space(2)
+                    colors: modelData.swatches || []
+                  }
                 }
               }
             }
@@ -1376,16 +1934,24 @@ Panel {
                 if (!expanded) lightPicker.reset()
               }
               Rectangle {
-                visible: !!(root.selected && root.selected.colorHex)
+                readonly property var mixed: root.selected && !root.selected.colorHex ? root.selected.swatches || [] : []
+                visible: !!(root.selected && root.selected.colorHex) || mixed.length > 1
                 anchors.right: parent.right
                 anchors.rightMargin: Style.space(8)
                 anchors.verticalCenter: parent.verticalCenter
                 width: Style.space(14)
                 height: width
                 radius: Style.cornerRadius
+                clip: true
                 color: root.selected && root.selected.colorHex ? root.selected.colorHex : "transparent"
                 border.width: 1
                 border.color: root.foreground
+                SwatchBar {
+                  visible: parent.mixed.length > 1
+                  anchors.fill: parent
+                  anchors.margins: 1
+                  colors: parent.mixed
+                }
               }
             }
             HuePicker {
@@ -1397,9 +1963,114 @@ Panel {
               fontFamily: root.fontFamily
               referenceHex: root.selected && root.selected.colorHex ? root.selected.colorHex : "#ffac4b"
               enabled: root.online && !root.busy
+              editingItem: root.editingSlider
+              onEditRequested: function(item) { root.editSlider(item) }
               onPicked: function(hex) { root.setLight("color", hex) }
               onInvalidColor: root.errorText = strings.t("panel.invalid_color")
               onEditingDone: root.restoreKeyboardFocus()
+            }
+            Flow {
+              visible: lightPicker.visible
+              width: parent.width
+              spacing: Style.space(4)
+              Row {
+                spacing: Style.space(4)
+                PanelButton {
+                  id: themeApply
+                  navigationId: "theme-apply"
+                  text: strings.t("theme.apply")
+                  tooltipText: strings.t("theme.apply_hint").arg(root.accentHex)
+                  bordered: true
+                  horizontalPadding: Style.space(6)
+                  verticalPadding: Style.space(3)
+                  fontSize: Style.font.bodySmall
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  enabled: root.online && !root.busy && root.themeUsable
+                  onClicked: root.setLight("tint", root.accentHex)
+                }
+                Rectangle {
+                  anchors.verticalCenter: themeApply.verticalCenter
+                  width: Style.space(9)
+                  height: width
+                  radius: width / 2
+                  color: Commons.Color.accent
+                  border.width: 1
+                  border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.5)
+                }
+              }
+              PanelButton {
+                visible: root.themeTarget !== ""
+                navigationId: "theme-follow"
+                iconText: root.followingTheme ? "☑" : "☐"
+                text: strings.t("theme.follow")
+                tooltipText: strings.t("theme.follow_hint")
+                selected: root.followingTheme
+                horizontalPadding: Style.space(6)
+                verticalPadding: Style.space(3)
+                fontSize: Style.font.bodySmall
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: root.online && !root.busy && root.themeUsable
+                onClicked: root.setPref("themeSync", root.followingTheme ? "" : root.themeTarget)
+              }
+            }
+            SectionButton {
+              id: sleepSection
+              visible: root.tab === "all" || root.tab === "groups" && root.group !== null
+              expanded: root.expandedLightSection === "sleep"
+              text: root.sleepTimer ? strings.t("sleep.active").arg(root.sleepTimer.name)
+                                        .arg(Commons.I18n.formatNumber(root.sleepMinutesLeft))
+                                    : strings.t("sleep.title")
+              onClicked: root.lightSections = Object.assign({}, root.lightSections, {[root.tab]: expanded ? "" : "sleep"})
+            }
+            Column {
+              visible: sleepSection.visible && sleepSection.expanded
+              width: parent.width
+              spacing: Style.space(4)
+              Flow {
+                width: parent.width
+                spacing: Style.space(4)
+                Repeater {
+                  model: [10, 30, 60]
+                  PanelButton {
+                    required property int modelData
+                    navigationId: "sleep:" + modelData
+                    text: strings.t("sleep.minutes").arg(Commons.I18n.formatNumber(modelData))
+                    bordered: true
+                    horizontalPadding: Style.space(7)
+                    verticalPadding: Style.space(3)
+                    fontSize: Style.font.bodySmall
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    enabled: root.online && !root.busy && !!root.selected && root.selected.on === true
+                    onClicked: root.startSleep(modelData)
+                  }
+                }
+                PanelButton {
+                  visible: !!root.sleepTimer
+                  navigationId: "sleep:cancel"
+                  text: strings.t("sleep.cancel")
+                  tooltipText: strings.t("sleep.cancel_hint")
+                  horizontalPadding: Style.space(7)
+                  verticalPadding: Style.space(3)
+                  fontSize: Style.font.bodySmall
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  enabled: root.online && !root.busy
+                  onClicked: root.run("sleep", ["cancel"])
+                }
+              }
+              Text {
+                width: parent.width
+                text: strings.t("sleep.hint")
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                color: root.foreground
+                opacity: 0.65
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
             }
           }
           Column {

@@ -20,7 +20,10 @@ class CinemaTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.enterContext(patch("hue.CINEMA", Path(directory.name) / "cinema.json"))
         self.enterContext(patch("hue.FAVORITES", Path(directory.name) / "favorites.json"))
+        self.enterContext(patch("hue.PREFS", Path(directory.name) / "prefs.json"))
+        self.enterContext(patch("hue.SLEEP", Path(directory.name) / "sleep.json"))
         self.enterContext(patch("hue.time.sleep"))
+        self.enterContext(patch("hue.open_connection"))
         self.bridge = {"type": "bridge", "bridge_id": "home"}
         self.lights = {
             COUCH: self.light(COUCH, "Couch", True, 60),
@@ -42,11 +45,12 @@ class CinemaTests(unittest.TestCase):
             light["dimming"] = {"brightness": brightness}
         return light
 
-    def write(self, config, method, path, payload):
+    def write(self, config, method, path, payload, conn=None):
         target = path.rsplit("/", 1)[-1]
         self.assertEqual(method, "PUT")
         self.assertIn(target, hue.cinema_store()["home"]["restore"])
-        self.lights[target].update(payload)
+        # A transition shapes the change; the bridge does not keep it as state.
+        self.lights[target].update({key: value for key, value in payload.items() if key != "dynamics"})
 
     def cinema(self, action, *args):
         return hue.cinema({}, action, args)
@@ -90,13 +94,29 @@ class CinemaTests(unittest.TestCase):
         result = self.cinema("start")
         self.assertEqual(result["state"]["cinema"]["color"], "#800000")
         writes = {call.args[2].rsplit("/", 1)[-1]: call.args[3] for call in self.request.call_args_list}
-        self.assertEqual(writes[COUCH], {"on": {"on": False}})
+        self.assertEqual(writes[COUCH], {"on": {"on": False}, "dynamics": {"duration": hue.CINEMA_FADE_MS}})
         self.assertEqual(writes[HALL]["color"], {"xy": hue.rgb_xy("#800000")})
         self.assertEqual(writes[HALL]["dimming"], {"brightness": 5})
         self.assertNotIn("color", writes[BAR])
 
         self.cinema("restore")
         self.assertEqual(self.lights[HALL]["color"], initial_color)
+
+    def test_cinema_fades_together_and_honors_a_slower_preference(self):
+        hue.set_pref("fadeMs", "3000")
+        self.cinema("start")
+        durations = {call.args[3]["dynamics"]["duration"] for call in self.request.call_args_list}
+        self.assertEqual(durations, {3000})
+
+    def test_unreachable_bridge_leaves_cinema_retryable(self):
+        initial = deepcopy(self.lights)
+        with patch("hue.open_connection", side_effect=TimeoutError("no route")):
+            result = self.cinema("start")
+        self.assertEqual(result["state"]["cinema"]["phase"], "partial")
+        self.assertEqual(self.lights, initial)
+        self.assertEqual(self.cinema("start")["state"]["cinema"]["phase"], "active")
+        self.cinema("restore")
+        self.assertEqual(self.lights, initial)
 
     def test_saved_ambient_color_is_independent_of_brightness(self):
         self.lights[HALL]["color"] = {"xy": hue.rgb_xy("#ffffff")}
@@ -124,7 +144,7 @@ class CinemaTests(unittest.TestCase):
     def test_start_retries_a_bridge_interruption_without_replacing_the_baseline(self):
         initial = deepcopy(self.lights)
 
-        def partial(config, method, path, payload):
+        def partial(config, method, path, payload, conn=None):
             if path.endswith(COUCH):
                 raise hue.HueUnavailableError("Bridge busy")
             self.write(config, method, path, payload)
@@ -142,7 +162,7 @@ class CinemaTests(unittest.TestCase):
         self.assertEqual(self.lights, initial)
 
     def test_lost_response_does_not_stop_reachable_lights_or_repeat_the_command(self):
-        def drop_response(config, method, path, payload):
+        def drop_response(config, method, path, payload, conn=None):
             if path.endswith(BAR):
                 raise TimeoutError("Response lost")
             self.write(config, method, path, payload)
@@ -152,8 +172,9 @@ class CinemaTests(unittest.TestCase):
         self.assertIn("Could not confirm the update for Bar", result["warning"])
         self.assertEqual(result["state"]["cinema"]["phase"], "active")
         self.assertFalse(self.lights[COUCH]["on"]["on"])
+        # Each lamp exactly once, and never repeated.
         targets = [call.args[2].rsplit("/", 1)[-1] for call in self.request.call_args_list]
-        self.assertEqual(targets, [BAR, COUCH, HALL])
+        self.assertEqual(sorted(targets), sorted([BAR, COUCH, HALL]))
 
     def test_settings_are_bridge_specific_and_protected_during_cinema(self):
         self.assertEqual(self.cinema("save", "12", HALL)["state"]["cinema"]["offLights"], [HALL])
@@ -220,7 +241,7 @@ class CinemaTests(unittest.TestCase):
     def test_restore_finishes_when_lamp_disconnects_during_the_write(self):
         self.cinema("start")
 
-        def disconnected(config, method, path, payload):
+        def disconnected(config, method, path, payload, conn=None):
             if path.endswith(BAR):
                 raise hue.HueLightError({BAR})
             self.write(config, method, path, payload)
@@ -233,7 +254,7 @@ class CinemaTests(unittest.TestCase):
         self.assertNotIn("restore", hue.cinema_store()["home"])
 
     def test_light_communication_warning_during_cinema_does_not_stop_activation(self):
-        def disconnected(config, method, path, payload):
+        def disconnected(config, method, path, payload, conn=None):
             if path.endswith(COUCH):
                 raise hue.HueLightError({COUCH})
             self.write(config, method, path, payload)
@@ -247,7 +268,7 @@ class CinemaTests(unittest.TestCase):
         self.assertIn(COUCH, hue.cinema_store()["home"]["restore"])
 
     def test_device_rejection_does_not_skip_other_lights(self):
-        def reject_bar(config, method, path, payload):
+        def reject_bar(config, method, path, payload, conn=None):
             if path.endswith(BAR):
                 raise hue.HueError("Device communication issue")
             self.write(config, method, path, payload)
@@ -259,13 +280,14 @@ class CinemaTests(unittest.TestCase):
         self.assertTrue(self.lights[BAR]["on"]["on"])
         self.assertFalse(self.lights[COUCH]["on"]["on"])
         self.assertEqual(self.lights[HALL]["dimming"], {"brightness": 5})
+        # Each lamp exactly once, and never repeated.
         targets = [call.args[2].rsplit("/", 1)[-1] for call in self.request.call_args_list]
-        self.assertEqual(targets, [BAR, COUCH, HALL])
+        self.assertEqual(sorted(targets), sorted([BAR, COUCH, HALL]))
 
     def test_communication_warning_is_reconciled_with_reported_brightness(self):
         initial = deepcopy(self.lights)
 
-        def warn_after_write(config, method, path, payload):
+        def warn_after_write(config, method, path, payload, conn=None):
             self.write(config, method, path, payload)
             if path.endswith(HALL) and "dimming" in payload:
                 if payload["dimming"]["brightness"] == 5:

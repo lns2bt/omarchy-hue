@@ -37,6 +37,9 @@ class HueTests(unittest.TestCase):
         self.favorites_patch = patch("hue.FAVORITES", Path(self.directory.name) / "favorites.json")
         self.favorites_patch.start()
         self.addCleanup(self.favorites_patch.stop)
+        self.enterContext(patch("hue.open_connection"))
+        for name in ("PREFS", "SLEEP", "CINEMA"):
+            self.enterContext(patch("hue." + name, Path(self.directory.name) / (name.lower() + ".json")))
 
     def scene_sample(self):
         return sample() + [
@@ -191,7 +194,7 @@ class HueTests(unittest.TestCase):
     @patch("hue.resource_id", side_effect=lambda value: value)
     @patch("hue.request")
     def test_group_color_only_targets_color_capable_members(self, request, resource_id, sleep):
-        request.side_effect = lambda config, method, path, body=None: (
+        request.side_effect = lambda config, method, path, body=None, conn=None: (
             {"data": sample()} if method == "GET" else {"data": []})
         hue.control({"ip": "192.168.1.2", "key": "key", "fingerprint": "x"},
                     "group", "room-a", "color", "#ff0000")
@@ -204,7 +207,7 @@ class HueTests(unittest.TestCase):
     @patch("hue.request")
     def test_color_room_with_only_color_lights_uses_grouped_write(self, request, resource_id):
         items = [item for item in sample() if item.get("id") != "light-b"]
-        request.side_effect = lambda config, method, path, body=None: (
+        request.side_effect = lambda config, method, path, body=None, conn=None: (
             {"data": items} if method == "GET" else {"data": []})
         hue.control({"ip": "192.168.1.2", "key": "key", "fingerprint": "x"},
                     "group", "room-a", "color", "#ff0000")
@@ -226,7 +229,7 @@ class HueTests(unittest.TestCase):
     @patch("hue.resource_id", side_effect=lambda value: value)
     @patch("hue.request")
     def test_all_uses_home_service_and_room_uses_group_service(self, request, resource_id):
-        request.side_effect = lambda config, method, path, body=None: (
+        request.side_effect = lambda config, method, path, body=None, conn=None: (
             {"data": sample()} if method == "GET" else {"data": []})
         config = {"ip": "192.168.1.2", "key": "key", "fingerprint": "x"}
         hue.control(config, "all", "home", "on", "false")
@@ -363,7 +366,7 @@ class HueTests(unittest.TestCase):
         items = sample() + [{"type": "light", "id": "light-c", "owner": {"rid": "device-a"},
                              "on": {"on": True}, "color": {"xy": {"x": 0.4, "y": 0.3}}}]
         resources.return_value = items
-        def write(config, method, path, payload):
+        def write(config, method, path, payload, conn=None):
             if path.endswith("light-c"):
                 raise TimeoutError("light unreachable")
             return {"data": []}
@@ -382,11 +385,18 @@ class HueTests(unittest.TestCase):
         items = self.temperature_sample()
         items[3]["color_temperature"] = items[2]["color_temperature"]
         resources.return_value = items
-        request.side_effect = [hue.HueError("Device communication issue"), {"data": []}]
+
+        def reject_ceiling(config, method, path, body=None, conn=None):
+            if path.endswith("/light/light-b"):
+                raise hue.HueError("Device communication issue")
+            return {"data": []}
+
+        request.side_effect = reject_ceiling
         result = hue.control({}, "group", "room-a", "temperature", "3000")
         self.assertIn("1 of 2 lights", result["warning"])
         self.assertIn("Ceiling failed", result["warning"])
-        self.assertTrue(request.call_args.args[2].endswith("/light/light-a"))
+        self.assertEqual(sorted(c.args[2] for c in request.call_args_list if c.args[1] == "PUT"),
+                         ["/clip/v2/resource/light/light-a", "/clip/v2/resource/light/light-b"])
 
     @patch("hue.resource_id", side_effect=lambda value: value)
     @patch("hue.request", side_effect=hue.HueLightError({"light-a"}))
@@ -434,6 +444,49 @@ class HueTests(unittest.TestCase):
             hue.control({}, "light", "light-a", "next_white", "")
             self.assertEqual(request.call_args.args[3], {"on": {"on": True}, "color_temperature": {"mirek": expected}})
             ct.update(mirek=expected, mirek_valid=True)
+
+    @patch("hue.resource_id", side_effect=lambda value: value)
+    @patch("hue.request", return_value={"data": []})
+    @patch("hue.resources")
+    def test_dimming_a_partly_lit_group_keeps_dark_lamps_off(self, resources, request, resource_id):
+        items = sample()
+        resources.return_value = items
+        hue.control({}, "group", "room-a", "brightness", "30")
+        self.assertEqual(request.call_args.args[3], {"dimming": {"brightness": 30.0}})
+        items[2]["on"]["on"] = False
+        hue.control({}, "group", "room-a", "brightness", "30")
+        self.assertEqual(request.call_args.args[3], {"dimming": {"brightness": 30.0}, "on": {"on": True}})
+        hue.control({}, "light", "light-b", "brightness", "30")
+        self.assertEqual(request.call_args.args[3], {"dimming": {"brightness": 30.0}, "on": {"on": True}})
+
+    @patch("hue.save")
+    @patch("hue.fingerprint", return_value="a" * 64)
+    @patch("hue.load", return_value={"ip": "192.168.1.2", "key": "existing-key", "fingerprint": "a" * 64})
+    def test_same_bridge_on_a_new_address_keeps_its_key(self, load, fingerprint, save):
+        result = hue.main(["trust", "192.168.1.9", "a" * 64])
+        self.assertEqual(result, {"trusted": True, "paired": True})
+        save.assert_called_once_with({"ip": "192.168.1.9", "fingerprint": "a" * 64, "key": "existing-key"})
+
+    @patch("hue.save")
+    @patch("hue.fingerprint", return_value="a" * 64)
+    def test_broken_configuration_can_be_replaced_from_the_panel(self, fingerprint, save):
+        config = Path(self.directory.name) / "hue.json"
+        config.write_text("[]")
+        config.chmod(0o600)
+        with patch("hue.CONFIG", config):
+            with self.assertRaisesRegex(hue.HueError, "invalid"):
+                hue.load()
+            self.assertEqual(hue.main(["probe", "192.168.1.2"])["fingerprint"], "a" * 64)
+            self.assertEqual(hue.main(["trust", "192.168.1.2", "a" * 64]), {"trusted": True, "paired": False})
+
+    @patch("hue.PinnedConnection")
+    def test_http_errors_show_bridge_descriptions(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 403
+        response.read.return_value = b'{"errors":[{"description":"unauthorized user"}]}'
+        with self.assertRaises(hue.HueAuthError) as caught:
+            hue.request({"ip": "192.168.1.2", "key": "k", "fingerprint": "pin"}, "GET", "/clip/v2/resource")
+        self.assertEqual(str(caught.exception), "Bridge returned HTTP 403. unauthorized user")
 
     @patch("hue.request", return_value={"data": {"unexpected": "object"}})
     def test_invalid_resource_list_is_not_treated_as_empty_bridge(self, request):

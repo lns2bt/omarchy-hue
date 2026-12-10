@@ -25,6 +25,8 @@ destination="$config_home/omarchy/plugins/local.hue"
 credentials="$config_home/omarchy/hue.json"
 favorites="$config_home/omarchy/hue-favorites.json"
 cinema="$config_home/omarchy/hue-cinema.json"
+prefs="$config_home/omarchy/hue-prefs.json"
+sleep_timer="$config_home/omarchy/hue-sleep.json"
 
 command -v omarchy >/dev/null || die "Missing command: omarchy"
 command -v omarchy-shell >/dev/null || die "Missing command: omarchy-shell"
@@ -38,6 +40,8 @@ if "$purge"; then
   [[ ! -L "$credentials" ]] || die "Refusing to remove a symlink: $credentials"
   [[ ! -L "$favorites" ]] || die "Refusing to remove a symlink: $favorites"
   [[ ! -L "$cinema" ]] || die "Refusing to remove a symlink: $cinema"
+  [[ ! -L "$prefs" ]] || die "Refusing to remove a symlink: $prefs"
+  [[ ! -L "$sleep_timer" ]] || die "Refusing to remove a symlink: $sleep_timer"
 fi
 python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1], encoding="utf-8")).get("id") != "local.hue")' "$destination/manifest.json" \
   || die "The directory does not contain a local.hue plugin."
@@ -46,8 +50,8 @@ omarchy plugin disable local.hue
 rm -r -- "$destination"
 omarchy-shell shell rescanPlugins >/dev/null
 if "$purge"; then
-  rm -f -- "$credentials" "$favorites" "$cinema"
-  printf 'Plugin, pairing, favorites, and Cinema data removed.\n'
+  rm -f -- "$credentials" "$favorites" "$cinema" "$prefs" "$sleep_timer"
+  printf 'Plugin, pairing, favorites, Cinema, and preference data removed.\n'
 else
-  printf 'Plugin removed. Pairing, favorites, and Cinema data were kept.\n'
+  printf 'Plugin removed. Pairing, favorites, Cinema, and preference data were kept.\n'
 fi

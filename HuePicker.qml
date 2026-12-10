@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Column {
@@ -10,6 +11,8 @@ Column {
   property string referenceHex: "#ffac4b"
   property bool liveDraft: false
   property var keyboardTarget: null
+  // The panel's active keyboard editor; arrows then adjust the square or strip.
+  property var editingItem: null
   readonly property bool editingText: hexInput.activeFocus
   readonly property bool validDraft: validHex(hexInput.text)
   property real hue: 0
@@ -20,6 +23,7 @@ Column {
   signal picked(string hex)
   signal invalidColor()
   signal editingDone()
+  signal editRequested(var item)
 
   spacing: Style.space(5)
 
@@ -60,6 +64,14 @@ Column {
     hexInput.text = previewHex()
   }
 
+  function clamp(value, low, high) {
+    return Math.max(low, Math.min(high, value))
+  }
+
+  function commitDraft() {
+    if (enabled) picked(previewHex())
+  }
+
   function apply() {
     if (!enabled) return false
     const hex = hexInput.text.trim().toLowerCase()
@@ -87,6 +99,15 @@ Column {
     radius: Style.cornerRadius
     clip: true
     color: Qt.hsva(picker.hue, 1, 1, 1)
+    readonly property bool keyboardEditing: picker.editingItem === square
+    function keyboardActivate() { picker.editRequested(square) }
+    function keyboardAdjust(dx, dy) {
+      picker.saturation = picker.clamp(picker.saturation + dx * 0.05, 0, 1)
+      picker.brightness = picker.clamp(picker.brightness - dy * 0.05, 0.01, 1)
+      hexInput.text = picker.previewHex()
+    }
+    function keyboardCommit() { picker.commitDraft() }
+    function keyboardCancel() { picker.reset() }
 
     Rectangle {
       anchors.fill: parent
@@ -134,6 +155,14 @@ Column {
       }
       onCanceled: picker.reset()
     }
+    Rectangle {
+      anchors.fill: parent
+      radius: parent.radius
+      color: "transparent"
+      visible: square.keyboardEditing || picker.keyboardTarget === square
+      border.width: square.keyboardEditing ? 2 : 1
+      border.color: square.keyboardEditing ? Commons.Color.accent : picker.foreground
+    }
   }
 
   Rectangle {
@@ -152,6 +181,14 @@ Column {
       GradientStop { position: 5 / 6; color: "#ff00ff" }
       GradientStop { position: 1; color: "#ff0000" }
     }
+    readonly property bool keyboardEditing: picker.editingItem === strip
+    function keyboardActivate() { picker.editRequested(strip) }
+    function keyboardAdjust(dx, dy) {
+      picker.hue = (picker.hue + (dx || -dy) / 48 + 1) % 1
+      hexInput.text = picker.previewHex()
+    }
+    function keyboardCommit() { picker.commitDraft() }
+    function keyboardCancel() { picker.reset() }
     Rectangle {
       x: picker.hue * (strip.width - width)
       width: Style.space(7)
@@ -170,6 +207,14 @@ Column {
       onPositionChanged: function(mouse) { if (pressed) picker.updateHue(mouse.x) }
       onReleased: picker.picked(picker.previewHex())
       onCanceled: picker.reset()
+    }
+    Rectangle {
+      anchors.fill: parent
+      radius: parent.radius
+      color: "transparent"
+      visible: strip.keyboardEditing || picker.keyboardTarget === strip
+      border.width: strip.keyboardEditing ? 2 : 1
+      border.color: strip.keyboardEditing ? Commons.Color.accent : picker.foreground
     }
   }
 

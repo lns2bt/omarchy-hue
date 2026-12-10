@@ -22,6 +22,20 @@ import urllib.request
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omarchy" / "hue.json"
 FAVORITES = CONFIG.with_name("hue-favorites.json")
 CINEMA = CONFIG.with_name("hue-cinema.json")
+PREFS = CONFIG.with_name("hue-prefs.json")
+SLEEP = CONFIG.with_name("hue-sleep.json")
+FADE_CHOICES = (0, 1000, 3000)
+SLEEP_CHOICES = (10, 30, 60)
+NIGHTLIGHT_FADE_MS = 2000
+# Cinema fades at least this long, so lamps reached a few ms apart change as one.
+CINEMA_FADE_MS = 1000
+# Waits before resending a light command the bridge refused with HTTP 429.
+RATE_LIMIT_RETRIES = (0.1, 0.2, 0.4, 0.8)
+WATCH_IDLE_SECONDS = 300
+MAX_EVENT_LINE = 1024 * 1024
+# Bridge events that change what the panel shows; sensors and buttons do not.
+WATCHED_TYPES = {"light", "grouped_light", "scene", "room", "zone", "device",
+                 "zigbee_connectivity", "bridge_home"}
 CINEMA_OFF_NAMES = {"couch", "bar", "kueche"}
 CINEMA_COLOR = "#800000"
 WHITE_PRESETS = (2200, 2900, 4300, 6500)
@@ -29,6 +43,8 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_DISCOVERY_BYTES = 64 * 1024
 MAX_DISCOVERED_BRIDGES = 16
 UUID_CHARS = set("0123456789abcdef-")
+THEME_TARGET = re.compile(r"all:home|group:[0-9a-f-]{36}")
+HEX_COLOR = re.compile(r"#[0-9a-f]{6}")
 LIGHT_COMMUNICATION_ISSUE = re.compile(
     r"device \(light\) ([0-9a-f-]{36}) has communication issues\b", re.IGNORECASE
 )
@@ -47,6 +63,10 @@ class HueCertificateError(HueError):
 
 
 class HueUnavailableError(HueError):
+    pass
+
+
+class HueRateLimitError(HueUnavailableError):
     pass
 
 
@@ -74,9 +94,14 @@ def load():
     try:
         if CONFIG.is_symlink() or CONFIG.stat().st_mode & 0o077:
             raise HueError("Hue configuration has insecure permissions (expected: 0600).")
-        return json.loads(CONFIG.read_text())
+        data = json.loads(CONFIG.read_text())
     except FileNotFoundError:
         return {}
+    except (ValueError, OSError) as exc:
+        raise HueError("The Hue configuration could not be read. Connect the bridge again.") from exc
+    if not isinstance(data, dict):
+        raise HueError("The Hue configuration is invalid. Connect the bridge again.")
+    return data
 
 
 def save(data, destination=CONFIG):
@@ -116,8 +141,18 @@ class PinnedConnection(http.client.HTTPSConnection):
             raise HueCertificateError("The bridge certificate has changed. Please trust the bridge again.")
 
 
-def request(config, method, path, body=None):
+def open_connection(config):
     conn = PinnedConnection(address(config["ip"]), config["fingerprint"])
+    conn.connect()
+    return conn
+
+
+def request(config, method, path, body=None, conn=None):
+    """One HTTPS call. A caller's open connection is reused and kept open."""
+    shared = conn is not None
+    if not shared:
+        conn = PinnedConnection(address(config["ip"]), config["fingerprint"])
+    finished = False
     headers = {"Accept": "application/json"}
     if config.get("key") and path != "/api":
         headers["hue-application-key"] = config["key"]
@@ -127,6 +162,7 @@ def request(config, method, path, body=None):
         conn.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
         response = conn.getresponse()
         raw = response.read(MAX_RESPONSE_BYTES + 1)
+        finished = response.isclosed()
         if len(raw) > MAX_RESPONSE_BYTES:
             raise HueError("The bridge response is too large.")
         try:
@@ -137,13 +173,17 @@ def request(config, method, path, body=None):
             result = {}
         if response.status >= 400:
             errors = result.get("errors", "") if isinstance(result, dict) else result
+            errors = "; ".join(str(error.get("description", error) if isinstance(error, dict) else error)
+                               for error in (errors if isinstance(errors, list) else [errors]) if error)
             if response.status in (401, 403):
                 error_type = HueAuthError
-            elif response.status == 429 or response.status >= 500:
+            elif response.status == 429:
+                error_type = HueRateLimitError
+            elif response.status >= 500:
                 error_type = HueUnavailableError
             else:
                 error_type = HueError
-            raise error_type("Bridge returned HTTP %d. %s" % (response.status, errors))
+            raise error_type(("Bridge returned HTTP %d. %s" % (response.status, errors)).strip())
         if isinstance(result, dict) and result.get("errors"):
             errors = result["errors"]
             descriptions = [str(error.get("description", error) if isinstance(error, dict) else error)
@@ -154,7 +194,10 @@ def request(config, method, path, body=None):
             raise HueError(next(description for description, issue in zip(descriptions, issues) if not issue))
         return result
     finally:
-        conn.close()
+        # A shared connection stays open for the next call once its response was
+        # read in full; otherwise http.client reconnects (and re-pins) by itself.
+        if not shared or not finished:
+            conn.close()
 
 
 def paired(config):
@@ -171,19 +214,6 @@ def resources(config):
             or any(not isinstance(item, dict) for item in result["data"])):
         raise HueError("The bridge returned an invalid resource list.")
     return result["data"]
-
-
-def bridge_write_interrupted(config, error):
-    if isinstance(error, BRIDGE_ERRORS):
-        return True
-    if not isinstance(error, (OSError, http.client.HTTPException)):
-        return False
-    # Check the bridge after a lost response without resending the old command.
-    try:
-        resources(config)
-    except REQUEST_ERRORS:
-        return True
-    return False
 
 
 def ref(services, kind):
@@ -251,7 +281,10 @@ def appearance(lights):
             "temperature": bool(warm), "mirek": temperatures[0] if temperatures and not mixed_temperature else None,
             "mixedTemperature": mixed_temperature,
             "mirekMin": min((l["mirekMin"] for l in warm), default=153),
-             "mirekMax": max((l["mirekMax"] for l in warm), default=500)}
+            "mirekMax": max((l["mirekMax"] for l in warm), default=500),
+            # Distinct colors of the lit lamps, for a mixed-color preview.
+            "swatches": list(dict.fromkeys(l["swatchHex"] for l in lights
+                                           if l["on"] and l["reachable"] and l["swatchHex"]))[:6]}
 
 
 def grouped_power(group, lights):
@@ -350,7 +383,8 @@ def snapshot(items):
         favorites_error = str(exc)
     return {"lights": lights, "groups": groups, "scenes": scenes, "bridgeId": bridge_id,
             "favorites": favorites, "favoritesError": favorites_error, "home": home_service,
-            "cinema": cinema_status(bridge_id, lights),
+            "cinema": cinema_status(bridge_id, lights), "prefs": prefs(),
+            "sleep": sleep_status(bridge_id, lights),
             "on": grouped_power(home_state, lights),
             "brightness": home_state.get("dimming", {}).get("brightness"),
             "color": any(light["color"] for light in lights), "paired": True, **appearance(lights)}
@@ -535,30 +569,31 @@ def update_cinema(config, action, args):
     uncertain = {}
     confirmed = set()
     bridge_interrupted = False
-    operations = list(changes.items())
-    for index, (target, desired) in enumerate(operations):
+    fade = max(prefs()["fadeMs"], CINEMA_FADE_MS)
+    writes = []
+    for target, desired in changes.items():
         light = lights.get(target)
         if not light or not light["reachable"]:
             light_issues.add(target)
+            continue
+        payload = light_changes(light, desired)
+        if payload:
+            writes.append((target, "/clip/v2/resource/light/" + resource_id(target), with_fade(payload, fade)))
         else:
-            payload = light_changes(light, desired)
-            try:
-                if payload:
-                    request(config, "PUT", "/clip/v2/resource/light/" + resource_id(target), payload)
-            except HueLightError:
-                light_issues.add(target)
-            except REQUEST_ERRORS as exc:
-                uncertain[target] = light["name"]
-                if index < len(operations) - 1 and bridge_write_interrupted(config, exc):
-                    bridge_interrupted = True
-                    break
-            else:
-                confirmed.add(target)
-            if payload and index < len(operations) - 1:
-                time.sleep(0.12)
-        if restoring:
-            entry["restore"].pop(target, None)
-            save(store, CINEMA)
+            confirmed.add(target)
+    # Every lamp gets its command at the same moment, so the room changes as one.
+    for target, error in write_lights(config, writes).items():
+        if error is None:
+            confirmed.add(target)
+        elif isinstance(error, HueLightError):
+            light_issues.add(target)
+        else:
+            uncertain[target] = lights[target]["name"]
+            if isinstance(error, BRIDGE_ERRORS):
+                bridge_interrupted = True
+    if restoring:
+        entry["restore"] = {}
+        save(store, CINEMA)
 
     if uncertain:
         # A bridge can report a per-light communication warning even when the
@@ -567,6 +602,7 @@ def update_cinema(config, action, args):
             reported = snapshot(resources(config))["lights"]
         except REQUEST_ERRORS:
             reported = []
+            bridge_interrupted = True
         for light in reported:
             target = light["id"]
             if target in uncertain and light["reachable"] and not light_changes(light, changes[target]):
@@ -578,6 +614,7 @@ def update_cinema(config, action, args):
         entry.pop("phase", None)
     else:
         entry["phase"] = "active" if confirmed and not bridge_interrupted else "partial"
+        forget_sleep(changes)
     save(store, CINEMA)
     warning = ""
     if bridge_interrupted:
@@ -644,10 +681,15 @@ def recall(config, target):
     if not any(s["id"] == target for s in view["scenes"]):
         raise HueError("Scene no longer exists on this bridge.")
     light_issues = set()
+    recall_payload = {"action": "active"}
+    fade = prefs()["fadeMs"]
+    if fade:
+        recall_payload["duration"] = fade
     try:
-        request(config, "PUT", "/clip/v2/resource/scene/" + resource_id(target), {"recall": {"action": "active"}})
+        request(config, "PUT", "/clip/v2/resource/scene/" + resource_id(target), {"recall": recall_payload})
     except HueLightError as exc:
         light_issues.update(exc.targets)
+    forget_sleep(None)
     return after_write(config, light_issues=light_issues)
 
 
@@ -695,21 +737,57 @@ def resource_id(value):
     return value
 
 
+def write_lights(config, writes):
+    """Send one PUT per light back to back, so the lamps change together.
+
+    writes: [(target, path, payload)]. A single kept-alive connection is opened
+    (and its certificate checked) before the first command; the bridge handles
+    requests one at a time anyway, so this reaches ten lamps in about 0.1 s,
+    where a new connection per lamp took seconds. Returns {target: None or error}.
+    """
+    if not writes:
+        return {}
+    try:
+        conn = open_connection(config)
+    except REQUEST_ERRORS as exc:
+        # Nothing was sent; report every write as failed, never half-sent.
+        error = HueUnavailableError("The bridge could not be reached: %s" % exc)
+        return {target: error for target, _, _ in writes}
+    results = {}
+    try:
+        for target, path, payload in writes:
+            for delay in RATE_LIMIT_RETRIES + (None,):
+                try:
+                    request(config, "PUT", path, payload, conn)
+                    results[target] = None
+                    break
+                except HueRateLimitError as exc:
+                    # The bridge refused the command outright, so a retry cannot repeat it.
+                    results[target] = exc
+                    if delay is None:
+                        break
+                    time.sleep(delay)
+                except REQUEST_ERRORS as exc:
+                    results[target] = exc
+                    break
+    finally:
+        conn.close()
+    return results
+
+
 def write_each_light(config, lights, operation, payload_for, light_issues):
+    results = write_lights(config, [(light["id"], "/clip/v2/resource/light/" + resource_id(light["id"]),
+                                       payload_for(light)) for light in lights])
     accepted = 0
     failures = []
-    for index, light in enumerate(lights):
-        try:
-            request(config, "PUT", "/clip/v2/resource/light/" + resource_id(light["id"]), payload_for(light))
+    for light in lights:
+        error = results.get(light["id"])
+        if error is None:
             accepted += 1
-        except HueLightError:
+        elif isinstance(error, HueLightError):
             light_issues.add(light["id"])
-        except REQUEST_ERRORS as exc:
-            failures.append("%s failed: %s" % (light["name"], exc))
-            if index < len(lights) - 1 and bridge_write_interrupted(config, exc):
-                break
-        if index < len(lights) - 1:
-            time.sleep(0.12)
+        else:
+            failures.append("%s failed: %s" % (light["name"], error))
     if not failures:
         return ""
     if not accepted:
@@ -773,17 +851,47 @@ def control(config, kind, target, operation, value):
         if not affected[0]["temperature"]:
             raise HueError("This light does not support white temperature.")
         payload = {"on": {"on": True}, "color_temperature": {"mirek": next_white_mirek(affected[0])}}
-    elif operation == "color":
+    elif operation == "white_lit":
+        # Night light: retune lamps already lit in white; never switch any on,
+        # and leave colored lamps, Cinema and a running sleep fade alone.
+        try:
+            kelvin = float(value)
+            if not math.isfinite(kelvin) or not 1000 <= kelvin <= 10000:
+                raise ValueError()
+        except ValueError as exc:
+            raise HueError("White temperature must be between 1000 and 10000 K.") from exc
+        if view["cinema"].get("phase") in ("applying", "active", "partial"):
+            return {"state": view}
+        fading = set(sleep_lights(view["bridgeId"]))
+        affected = [light for light in affected if light["temperature"] and light["whiteMode"]
+                    and light["on"] and light["reachable"] and light["id"] not in fading]
+        if not affected:
+            return {"state": view}
+        individual = True
+        payload_for = lambda light: {"color_temperature": {"mirek": clamp_mirek(light, kelvin)},
+                                     "dynamics": {"duration": NIGHTLIGHT_FADE_MS}}
+    elif operation in ("color", "tint", "theme"):
         colored = [l for l in affected if l["color"]]
-        if not colored:
-            raise HueError("No color-capable lights in this selection.")
         xy = rgb_xy(value)
-        payload = {"on": {"on": True}, "color": {"xy": xy},
-                   "dimming": {"brightness": color_brightness(value)}}
+        if operation == "theme":
+            # Following the theme: remember the accent, and tint only lamps that
+            # are lit, so a dark room does not light up when the theme changes.
+            set_pref("themeAccent", value.lower())
+            view["prefs"] = prefs()
+            fading = set(sleep_lights(view["bridgeId"]))
+            colored = [l for l in colored if l["on"] and l["reachable"] and l["id"] not in fading]
+            if not colored or view["cinema"].get("phase") in ("applying", "active", "partial"):
+                return {"state": view}
+        elif not colored:
+            raise HueError("No color-capable lights in this selection.")
+        payload = {"on": {"on": True}, "color": {"xy": xy}}
+        # A tint (the theme accent) keeps each lamp's brightness.
+        if operation == "color":
+            payload["dimming"] = {"brightness": color_brightness(value)}
         # Keep the bridge's fast grouped write when all members support color.
         individual = kind == "light" or not service or len(colored) != len(affected)
         affected = colored
-        payload_for = lambda light: payload
+        payload_for = lambda light: with_fade(payload)
     else:
         if not service:
             raise HueError("No group service is available on the bridge.")
@@ -799,6 +907,9 @@ def control(config, kind, target, operation, value):
             payload = {"dimming": {"brightness": brightness}, "on": {"on": True}}
             if kind != "light":
                 affected = [light for light in affected if light["brightness"] is not None]
+                # Dim what is lit; only a fully dark group is switched on.
+                if any(light["on"] and light["reachable"] for light in affected):
+                    del payload["on"]
         else:
             raise HueError("Unknown action.")
 
@@ -809,16 +920,233 @@ def control(config, kind, target, operation, value):
 
     warning = ""
     if individual:
+        if operation == "temperature":
+            payload_for = (lambda write: lambda light: with_fade(write(light)))(payload_for)
         warning = write_each_light(config, reachable, operation, payload_for, light_issues)
     else:
         endpoint = "light" if kind == "light" else "grouped_light"
         try:
-            request(config, "PUT", "/clip/v2/resource/%s/%s" % (endpoint, resource_id(service)), payload)
+            request(config, "PUT", "/clip/v2/resource/%s/%s" % (endpoint, resource_id(service)), with_fade(payload))
         except HueLightError as exc:
             light_issues.update(exc.targets)
+    if operation != "white_lit":
+        forget_sleep(light["id"] for light in reachable)
     # The PUT was accepted by the bridge. A subsequent GET may fail even though
     # the lights changed; never report that as a failed write or blindly retry.
     return after_write(config, warning, light_issues)
+
+
+def json_store(path, label):
+    try:
+        with path.open("rb") as source:
+            raw = source.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError()
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError()
+        return data
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as exc:
+        raise HueError("Could not read %s. Check %s." % (label, path.name)) from exc
+
+
+def prefs():
+    """Panel preferences. A damaged file falls back to defaults, never blocks lighting."""
+    try:
+        data = json_store(PREFS, "preferences")
+    except HueError:
+        data = {}
+    fade = data.get("fadeMs")
+    theme = data.get("themeSync")
+    accent = data.get("themeAccent")
+    return {"fadeMs": fade if type(fade) is int and fade in FADE_CHOICES else 0,
+            "followNightlight": data.get("followNightlight") is True,
+            "themeSync": theme if isinstance(theme, str) and THEME_TARGET.fullmatch(theme) else "",
+            "themeAccent": accent if isinstance(accent, str) and HEX_COLOR.fullmatch(accent) else ""}
+
+
+def set_pref(key, value):
+    data = json_store(PREFS, "preferences")
+    if key == "fadeMs" and value.isdecimal() and int(value) in FADE_CHOICES:
+        data[key] = int(value)
+    elif key == "followNightlight" and value in ("true", "false"):
+        data[key] = value == "true"
+    elif key == "themeSync" and (value == "" or THEME_TARGET.fullmatch(value)):
+        data[key] = value
+    elif key == "themeAccent" and HEX_COLOR.fullmatch(value.lower()):
+        data[key] = value.lower()
+    else:
+        raise HueError("Invalid preference.")
+    save(data, PREFS)
+    return {"prefs": prefs()}
+
+
+def with_fade(payload, duration=None):
+    duration = prefs()["fadeMs"] if duration is None else duration
+    return dict(payload, dynamics={"duration": duration}) if duration else payload
+
+
+def sleep_entry(bridge_id):
+    try:
+        entry = json_store(SLEEP, "the sleep timer")
+    except HueError:
+        return None
+    if (entry.get("bridgeId") != bridge_id or not bridge_id or not isinstance(entry.get("restore"), dict)
+            or not isinstance(entry.get("endsAt"), (int, float)) or entry["endsAt"] <= time.time()):
+        return None
+    return entry
+
+
+def sleep_lights(bridge_id):
+    entry = sleep_entry(bridge_id)
+    return list(entry["restore"]) if entry else []
+
+
+def sleep_status(bridge_id, lights):
+    entry = sleep_entry(bridge_id)
+    if not entry:
+        return None
+    return {"name": str(entry.get("name", ""))[:128], "endsAt": entry["endsAt"],
+            "lights": [light["id"] for light in lights if light["id"] in entry["restore"]]}
+
+
+def forget_sleep(targets):
+    """A manual change to a fading lamp ends the sleep timer (None: always)."""
+    try:
+        entry = json_store(SLEEP, "the sleep timer")
+    except HueError:
+        entry = {"damaged": True}
+    if not entry:
+        return
+    if targets is not None and not entry.get("damaged"):
+        if not set(entry.get("restore", {})) & set(targets):
+            return
+    try:
+        SLEEP.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def sleep(config, action, args):
+    items = resources(config)
+    view = snapshot(items)
+    if action == "cancel":
+        entry = sleep_entry(view["bridgeId"])
+        forget_sleep(None)
+        if not entry:
+            return {"state": snapshot(resources(config))}
+        lights = [light for light in view["lights"] if light["id"] in entry["restore"] and light["reachable"]]
+        restore = entry["restore"]
+        light_issues = set()
+        warning = write_each_light(config, lights, "restore",
+                                   lambda light: with_fade(restore[light["id"]]), light_issues) if lights else ""
+        return after_write(config, warning, light_issues)
+
+    kind, target, minutes = args
+    if not minutes.isdecimal() or int(minutes) not in SLEEP_CHOICES:
+        raise HueError("Choose a sleep timer of %s minutes." % ", ".join(map(str, SLEEP_CHOICES)))
+    if kind == "all":
+        service, name, affected = view["home"], "Entire home", view["lights"]
+    elif kind == "group":
+        group = next((g for g in view["groups"] if g["id"] == target), None)
+        if not group:
+            raise HueError("Group not found.")
+        raw_group = next(x for x in items if x.get("id") == target)
+        owners = {x["id"]: x.get("owner", {}).get("rid") for x in items if x.get("type") == "light"}
+        service, name, affected = group["service"], group["name"], members(raw_group, view["lights"], owners)
+    else:
+        raise HueError("Unknown sleep scope.")
+    if not service:
+        raise HueError("No group service is available on the bridge.")
+    lit = [light for light in affected if light["on"] and light["reachable"]]
+    if not lit:
+        raise HueError("Nothing is on in %s." % name)
+    duration = int(minutes) * 60_000
+    # The bridge runs the fade itself, so it finishes even if this computer sleeps.
+    save({"bridgeId": view["bridgeId"], "name": name, "endsAt": time.time() + duration / 1000,
+          "restore": {light["id"]: light_settings(light) for light in lit}}, SLEEP)
+    light_issues = set()
+    try:
+        request(config, "PUT", "/clip/v2/resource/grouped_light/" + resource_id(service),
+                {"on": {"on": False}, "dynamics": {"duration": duration}})
+    except HueLightError as exc:
+        light_issues.update(exc.targets)
+    except REQUEST_ERRORS:
+        forget_sleep(None)
+        raise
+    return after_write(config, light_issues=light_issues)
+
+
+def relocate(config):
+    """Follow the paired bridge to a new DHCP address, matched by its pinned certificate."""
+    paired(config)
+    for bridge in discover(online=False).get("bridges", []):
+        if bridge["ip"] == config["ip"]:
+            continue
+        try:
+            if fingerprint(bridge["ip"]) != config["fingerprint"]:
+                continue
+        except (OSError, HueError):
+            continue
+        save(dict(config, ip=bridge["ip"]))
+        return {"relocated": True, "ip": bridge["ip"]}
+    return {"relocated": False}
+
+
+def emit(message):
+    print(json.dumps(message), flush=True)
+
+
+def changed_types(data):
+    try:
+        events = json.loads(data)
+    except (ValueError, UnicodeDecodeError):
+        return set()
+    kinds = set()
+    for event in events if isinstance(events, list) else []:
+        for item in event.get("data", []) if isinstance(event, dict) else []:
+            if isinstance(item, dict) and item.get("type") in WATCHED_TYPES:
+                kinds.add(item["type"])
+    return kinds
+
+
+def watch(config):
+    """Stream bridge changes as JSON lines until the bridge goes away."""
+    paired(config)
+    while True:
+        conn = PinnedConnection(address(config["ip"]), config["fingerprint"])
+        streaming = False
+        try:
+            conn.request("GET", "/eventstream/clip/v2",
+                         headers={"Accept": "text/event-stream", "hue-application-key": config["key"]})
+            response = conn.getresponse()
+            if response.status in (401, 403):
+                raise HueAuthError("Bridge returned HTTP %d." % response.status)
+            if response.status >= 400:
+                raise HueUnavailableError("Bridge returned HTTP %d." % response.status)
+            conn.sock.settimeout(WATCH_IDLE_SECONDS)
+            streaming = True
+            emit({"connected": True})
+            while True:
+                line = response.readline(MAX_EVENT_LINE + 1)
+                if not line:
+                    break
+                if len(line) > MAX_EVENT_LINE:
+                    raise HueError("The bridge sent an oversized event.")
+                if line.startswith(b"data:"):
+                    kinds = changed_types(line[5:])
+                    if kinds:
+                        emit({"changed": sorted(kinds)})
+        except TimeoutError:
+            # Quiet for a while: reconnect, which also proves the bridge is still there.
+            # A bridge that does not answer at all ends the watch instead.
+            if not streaming:
+                raise
+        finally:
+            conn.close()
+        time.sleep(1)
 
 
 def discovered_bridges(candidates):
@@ -834,7 +1162,7 @@ def discovered_bridges(candidates):
     return list(bridges.values())
 
 
-def discover():
+def discover(online=True):
     try:
         scan = subprocess.run(["avahi-browse", "-rtp", "_hue._tcp"],
                               capture_output=True, text=True, errors="replace", timeout=4, check=False)
@@ -845,6 +1173,8 @@ def discover():
             return {"bridges": found}
     except (OSError, subprocess.TimeoutExpired):
         pass
+    if not online:
+        return {"bridges": []}
     try:
         with urllib.request.urlopen("https://discovery.meethue.com/", timeout=4) as response:
             raw = response.read(MAX_DISCOVERY_BYTES + 1)
@@ -858,9 +1188,36 @@ def discover():
     return {"bridges": [], "error": "Bridge not found. Enter its IP address manually."}
 
 
+def trust(value, expected):
+    ip = address(value)
+    expected = expected.lower()
+    if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+        raise HueError("Invalid certificate fingerprint.")
+    if fingerprint(ip) != expected:
+        raise HueError("The certificate changed since it was checked.")
+    try:
+        config = load()
+    except HueError:
+        config = {}
+    # The pinned certificate identifies the bridge, so its key survives a new
+    # DHCP address. A different certificate always requires pairing again.
+    key = config.get("key", "") if config.get("fingerprint") == expected else ""
+    save({"ip": ip, "fingerprint": expected, "key": key})
+    return {"trusted": True, "paired": bool(key)}
+
+
 def main(args):
-    config = load()
     command = args[0] if args else "status"
+    if command == "discover":
+        return discover()
+    if command == "probe" and len(args) == 2:
+        ip = address(args[1])
+        return {"ip": ip, "fingerprint": fingerprint(ip)}
+    if command == "trust" and len(args) == 3:
+        return trust(args[1], args[2])
+    if command == "prefs" and len(args) == 4 and args[1] == "set":
+        return set_pref(args[2], args[3])
+    config = load()
     if command == "cinema" and (
         len(args) == 2 and args[1] in ("start", "restore") or len(args) >= 3 and args[1] == "save"
     ):
@@ -869,21 +1226,12 @@ def main(args):
         return recall(config, args[1])
     if command == "favorite" and len(args) == 4:
         return favorite(config, *args[1:])
-    if command == "discover":
-        return discover()
-    if command == "probe" and len(args) == 2:
-        ip = address(args[1])
-        return {"ip": ip, "fingerprint": fingerprint(ip)}
-    if command == "trust" and len(args) == 3:
-        ip = address(args[1])
-        expected = args[2].lower()
-        if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
-            raise HueError("Invalid certificate fingerprint.")
-        if fingerprint(ip) != expected:
-            raise HueError("The certificate changed since it was checked.")
-        key = config.get("key", "") if config.get("ip") == ip and config.get("fingerprint") == expected else ""
-        save({"ip": ip, "fingerprint": expected, "key": key})
-        return {"trusted": True, "paired": bool(key)}
+    if command == "sleep" and (len(args) == 2 and args[1] == "cancel" or len(args) == 5 and args[1] == "start"):
+        return sleep(config, args[1], args[2:])
+    if command == "relocate" and len(args) == 1:
+        return relocate(config)
+    if command == "watch" and len(args) == 1:
+        return watch(config)
     if command == "pair":
         if not config.get("fingerprint"):
             raise HueError("Trust the bridge first.")
